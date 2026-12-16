@@ -1,12 +1,16 @@
 """TeamTalk VO Client für Android (Toga/BeeWare).
 
-Vier Tabs: Verbindung, Kanäle, Chat, Audio. Alle Bedienelemente sind native
+Fünf Tabs (mehr erlaubt die Android-Navigationsleiste nicht):
+Verbindung, Kanäle, Benutzer, Chat, Audio. Alle Bedienelemente sind native
 Android-Views, die TalkBack direkt vorliest; Statuszeilen sind Live Regions,
 wichtige Ereignisse werden zusätzlich angesagt.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -16,11 +20,16 @@ from toga.style.pack import COLUMN, ROW
 
 from . import android
 from .servers import Server, ServerList
-from .tt import TeamTalkClient
+from .tt import STATUS_AWAY, STATUS_ONLINE, TeamTalkClient, UserRight, format_size
 
 ROOT_LABEL = "Hauptkanal"
 NEW_SERVER = "Neuer Server"
+TO_CHANNEL = "An den Kanal"
+TO_BROADCAST = "Rundruf an alle"
+NO_USER = "Kein Benutzer"
+NO_FILE = "Keine Dateien"
 PUMP_INTERVAL = 0.05
+RECONNECT_DELAY = 5
 
 
 def _row(*children) -> toga.Box:
@@ -31,40 +40,79 @@ def _column(*children) -> toga.Box:
     return toga.Box(children=list(children), style=Pack(direction=COLUMN, margin=10))
 
 
+def _heading(text: str) -> toga.Label:
+    return toga.Label(text, style=Pack(margin_top=14, margin_bottom=4, font_weight="bold"))
+
+
+def _unique(labels: dict, label: str, value) -> None:
+    """Label eindeutig machen (Selection-Einträge müssen sich unterscheiden)."""
+    base, n = label, 2
+    while label in labels:
+        label = f"{base} ({n})"
+        n += 1
+    labels[label] = value
+
+
 class TeamTalkVOApp(toga.App):
     # ------------------------------------------------------------------
     # Aufbau
     # ------------------------------------------------------------------
 
     def startup(self) -> None:
-        self.servers = ServerList(Path(self.paths.data) / "servers.json")
+        data = Path(self.paths.data)
+        self.servers = ServerList(data / "servers.json")
+        self._settings_path = data / "settings.json"
+        self.settings = self._load_settings()
         self.client = TeamTalkClient(self._on_tt_event)
         self._channel_ids: dict[str, int] = {}
-        self._lists_dirty = False
+        self._user_ids: dict[str, int] = {}
+        self._file_ids: dict[str, int] = {}
+        self._recipients: dict[str, int] = {}
+        self._dirty = False
         self._ptt_on = False
+        self._active_server: Server | None = None
+        self._last_channel_path = ""
+        self._reconnecting = False
+        self._downloads: dict[str, object] = {}  # lokaler Pfad → Ziel-URI
+        self._ready = False
 
-        tabs = toga.OptionContainer(
+        self.tabs = toga.OptionContainer(
             content=[
-                ("Verbindung", toga.ScrollContainer(content=self._build_connection(), horizontal=False)),
-                ("Kanäle", toga.ScrollContainer(content=self._build_channels(), horizontal=False)),
+                ("Verbindung", self._scroll(self._build_connection())),
+                ("Kanäle", self._scroll(self._build_channels())),
+                ("Benutzer", self._scroll(self._build_users())),
                 ("Chat", self._build_chat()),
-                ("Audio", toga.ScrollContainer(content=self._build_audio(), horizontal=False)),
+                ("Audio", self._scroll(self._build_audio())),
             ],
             style=Pack(flex=1),
         )
         self.main_window = toga.MainWindow(title=self.formal_name)
-        self.main_window.content = tabs
+        self.main_window.content = self.tabs
         self.main_window.show()
 
-        for label in (self.status, self.channel_status, self.chat_last, self.audio_status):
+        for label in (self.status, self.channel_status, self.user_status, self.chat_last,
+                      self.audio_status, self.file_status):
             android.set_live_region(label)
-        self._refresh_server_choice()
+        self._refresh_server_choice(select=self.settings.get("last_server"))
+        last = self.settings.get("last_form")
+        if isinstance(last, dict) and self.server_choice.value == NEW_SERVER:
+            self._fill_form(Server(**{k: v for k, v in last.items()
+                                      if k in Server.__dataclass_fields__}))
         self._set_connected_ui(False)
-        self.loop.create_task(self._pump_loop())
+        self._ready = True
+        self._apply_audio_settings()
+
+    async def on_running(self) -> None:
+        """Läuft, sobald die echte Ereignisschleife aktiv ist."""
+        self._loop = asyncio.get_running_loop()
+        await self._pump_loop()
+
+    @staticmethod
+    def _scroll(box: toga.Box) -> toga.ScrollContainer:
+        return toga.ScrollContainer(content=box, horizontal=False)
 
     def _build_connection(self) -> toga.Box:
-        self.server_choice = toga.Selection(on_change=self._on_server_chosen,
-                                            style=Pack(flex=1))
+        self.server_choice = toga.Selection(on_change=self._on_server_chosen, style=Pack(flex=1))
         android.set_description(self.server_choice, "Gespeicherter Server")
         self.f_name = toga.TextInput(placeholder="Name (optional)")
         self.f_host = toga.TextInput(placeholder="Serveradresse")
@@ -74,11 +122,23 @@ class TeamTalkVOApp(toga.App):
         self.f_user = toga.TextInput(placeholder="Benutzername")
         self.f_pass = toga.PasswordInput(placeholder="Passwort")
         self.f_encrypted = toga.Switch("Verschlüsselt")
+        self.sw_reconnect = toga.Switch("Automatisch neu verbinden",
+                                        value=self.settings.get("auto_reconnect", True),
+                                        on_change=self._on_reconnect_setting)
         self.btn_connect = toga.Button("Verbinden", on_press=self._on_connect, style=Pack(flex=1))
         self.btn_disconnect = toga.Button("Trennen", on_press=self._on_disconnect, style=Pack(flex=1))
         self.btn_save = toga.Button("Server speichern", on_press=self._on_save, style=Pack(flex=1))
         self.btn_delete = toga.Button("Server löschen", on_press=self._on_delete, style=Pack(flex=1))
         self.status = toga.Label("Nicht verbunden", style=Pack(margin_top=8))
+        self.server_info = toga.Label("", style=Pack(margin_top=4))
+
+        self.f_new_nick = toga.TextInput(placeholder="Neuer Nickname", style=Pack(flex=1))
+        android.set_description(self.f_new_nick, "Neuer Nickname")
+        self.btn_nick = toga.Button("Nickname ändern", on_press=self._on_change_nick)
+        self.sw_away = toga.Switch("Abwesend")
+        self.f_status_msg = toga.TextInput(placeholder="Statusnachricht", style=Pack(flex=1))
+        android.set_description(self.f_status_msg, "Statusnachricht")
+        self.btn_status = toga.Button("Status setzen", on_press=self._on_change_status)
 
         fields = []
         for caption, widget in (("Name", self.f_name), ("Server", self.f_host),
@@ -92,53 +152,150 @@ class TeamTalkVOApp(toga.App):
             _row(self.server_choice),
             *fields,
             _row(self.f_encrypted),
+            _row(self.sw_reconnect),
             _row(self.btn_connect, self.btn_disconnect),
             _row(self.btn_save, self.btn_delete),
             self.status,
+            self.server_info,
+            _heading("Mein Status"),
+            _row(self.f_new_nick),
+            _row(self.btn_nick),
+            _row(self.sw_away),
+            _row(self.f_status_msg),
+            _row(self.btn_status),
         )
 
     def _build_channels(self) -> toga.Box:
-        self.channel_choice = toga.Selection(style=Pack(flex=1))
+        self.channel_choice = toga.Selection(on_change=self._on_channel_chosen, style=Pack(flex=1))
         android.set_description(self.channel_choice, "Kanal auswählen")
         self.f_channel_pw = toga.PasswordInput(placeholder="Kanalpasswort (falls nötig)",
                                                style=Pack(flex=1))
         android.set_description(self.f_channel_pw, "Kanalpasswort")
         self.btn_join = toga.Button("Kanal betreten", on_press=self._on_join, style=Pack(flex=1))
         self.btn_leave = toga.Button("Kanal verlassen", on_press=self._on_leave, style=Pack(flex=1))
+        self.channel_topic = toga.Label("", style=Pack(margin_top=4))
         self.channel_status = toga.Label("Nicht verbunden", style=Pack(margin_top=8))
-        self.user_list = toga.MultilineTextInput(readonly=True, style=Pack(height=320, margin_top=8))
+        self.user_list = toga.MultilineTextInput(readonly=True, style=Pack(height=260, margin_top=8))
         android.set_description(self.user_list, "Benutzer im aktuellen Kanal")
+
+        self.f_new_channel = toga.TextInput(placeholder="Name des neuen Kanals", style=Pack(flex=1))
+        android.set_description(self.f_new_channel, "Name des neuen Kanals")
+        self.f_new_topic = toga.TextInput(placeholder="Thema (optional)", style=Pack(flex=1))
+        android.set_description(self.f_new_topic, "Thema des neuen Kanals")
+        self.f_new_pw = toga.PasswordInput(placeholder="Passwort (optional)", style=Pack(flex=1))
+        android.set_description(self.f_new_pw, "Passwort des neuen Kanals")
+        self.sw_permanent = toga.Switch("Dauerhaft (nur mit Rechten)")
+        self.btn_create = toga.Button("Unterkanal anlegen", on_press=self._on_create_channel,
+                                      style=Pack(flex=1))
+        self.btn_remove_channel = toga.Button("Ausgewählten Kanal löschen",
+                                              on_press=self._on_remove_channel, style=Pack(flex=1))
+        self.f_topic = toga.TextInput(placeholder="Neues Thema für den eigenen Kanal",
+                                      style=Pack(flex=1))
+        android.set_description(self.f_topic, "Neues Kanalthema")
+        self.btn_topic = toga.Button("Thema ändern", on_press=self._on_change_topic, style=Pack(flex=1))
+
+        self.file_choice = toga.Selection(style=Pack(flex=1))
+        android.set_description(self.file_choice, "Datei im Kanal")
+        self.btn_download = toga.Button("Herunterladen", on_press=self._on_download, style=Pack(flex=1))
+        self.btn_upload = toga.Button("Hochladen", on_press=self._on_upload, style=Pack(flex=1))
+        self.btn_delete_file = toga.Button("Datei löschen", on_press=self._on_delete_file,
+                                           style=Pack(flex=1))
+        self.file_status = toga.Label("", style=Pack(margin_top=4))
+
         return _column(
             _row(self.channel_choice),
             _row(self.f_channel_pw),
             _row(self.btn_join, self.btn_leave),
             self.channel_status,
+            self.channel_topic,
             toga.Label("Benutzer im Kanal:", style=Pack(margin_top=8)),
             self.user_list,
+            _heading("Dateien im eigenen Kanal"),
+            _row(self.file_choice),
+            _row(self.btn_download, self.btn_upload),
+            _row(self.btn_delete_file),
+            self.file_status,
+            _heading("Kanal anlegen"),
+            toga.Label("Wird unter dem oben ausgewählten Kanal angelegt."),
+            _row(self.f_new_channel),
+            _row(self.f_new_topic),
+            _row(self.f_new_pw),
+            _row(self.sw_permanent),
+            _row(self.btn_create),
+            _row(self.btn_remove_channel),
+            _heading("Kanalthema"),
+            _row(self.f_topic),
+            _row(self.btn_topic),
+        )
+
+    def _build_users(self) -> toga.Box:
+        self.user_choice = toga.Selection(on_change=self._on_user_chosen, style=Pack(flex=1))
+        android.set_description(self.user_choice, "Benutzer auswählen")
+        self.user_details = toga.MultilineTextInput(readonly=True, style=Pack(height=200))
+        android.set_description(self.user_details, "Details zum Benutzer")
+        self.btn_pm = toga.Button("Private Nachricht", on_press=self._on_private_message,
+                                  style=Pack(flex=1))
+        self.sw_user_mute = toga.Switch("Diesen Benutzer stummschalten", on_change=self._on_user_mute)
+        self.sl_user_volume = toga.Slider(min=0, max=100, value=50, on_release=self._on_user_volume,
+                                          style=Pack(flex=1))
+        android.set_description(self.sl_user_volume, "Lautstärke dieses Benutzers")
+        self.btn_move = toga.Button("In meinen Kanal holen", on_press=self._on_move_user,
+                                    style=Pack(flex=1))
+        self.btn_kick_channel = toga.Button("Aus dem Kanal werfen", on_press=self._on_kick_channel,
+                                            style=Pack(flex=1))
+        self.btn_kick_server = toga.Button("Vom Server werfen", on_press=self._on_kick_server,
+                                           style=Pack(flex=1))
+        self.btn_ban = toga.Button("Bannen", on_press=self._on_ban, style=Pack(flex=1))
+        self.user_status = toga.Label("", style=Pack(margin_top=8))
+        self.f_broadcast = toga.TextInput(placeholder="Rundruf an alle Benutzer", style=Pack(flex=1))
+        android.set_description(self.f_broadcast, "Rundruf an alle Benutzer")
+        self.btn_broadcast = toga.Button("Rundruf senden", on_press=self._on_broadcast,
+                                         style=Pack(flex=1))
+        return _column(
+            _row(self.user_choice),
+            self.user_details,
+            _row(self.btn_pm),
+            _row(self.sw_user_mute),
+            toga.Label("Lautstärke dieses Benutzers"),
+            _row(self.sl_user_volume),
+            _heading("Moderation (je nach Rechten)"),
+            _row(self.btn_move),
+            _row(self.btn_kick_channel),
+            _row(self.btn_kick_server, self.btn_ban),
+            self.user_status,
+            _heading("Rundruf"),
+            _row(self.f_broadcast),
+            _row(self.btn_broadcast),
         )
 
     def _build_chat(self) -> toga.Box:
+        self.recipient_choice = toga.Selection(style=Pack(flex=1))
+        android.set_description(self.recipient_choice, "Empfänger")
         self.chat_log = toga.MultilineTextInput(readonly=True, style=Pack(flex=1))
         android.set_description(self.chat_log, "Chatverlauf")
-        self.chat_input = toga.TextInput(placeholder="Nachricht an den Kanal",
-                                         on_confirm=self._on_send, style=Pack(flex=1))
+        self.chat_input = toga.TextInput(placeholder="Nachricht", on_confirm=self._on_send,
+                                         style=Pack(flex=1))
         android.set_description(self.chat_input, "Nachricht eingeben")
         self.btn_send = toga.Button("Senden", on_press=self._on_send)
         self.chat_last = toga.Label("", style=Pack(margin_top=4))
         return toga.Box(
-            children=[self.chat_log, self.chat_last, _row(self.chat_input, self.btn_send)],
+            children=[_row(self.recipient_choice), self.chat_log, self.chat_last,
+                      _row(self.chat_input, self.btn_send)],
             style=Pack(direction=COLUMN, margin=10, flex=1),
         )
 
     def _build_audio(self) -> toga.Box:
+        s = self.settings
         self.btn_ptt = toga.Button("Sprechen ein", on_press=self._on_ptt, style=Pack(flex=1))
         self.sw_vox = toga.Switch("Sprachaktivierung", on_change=self._on_vox)
-        self.sl_vox = toga.Slider(min=0, max=100, value=10, on_change=self._on_vox_level)
+        self.sl_vox = toga.Slider(min=0, max=100, value=s.get("vox_level", 10),
+                                  on_release=self._on_vox_level)
         android.set_description(self.sl_vox, "Schwelle der Sprachaktivierung")
         self.sw_mute = toga.Switch("Alle stummschalten", on_change=self._on_mute)
-        self.sl_volume = toga.Slider(min=0, max=100, value=50, on_change=self._on_volume)
+        self.sl_volume = toga.Slider(min=0, max=100, value=s.get("volume", 50),
+                                     on_release=self._on_volume)
         android.set_description(self.sl_volume, "Lautstärke")
-        self.sl_gain = toga.Slider(min=0, max=100, value=50, on_change=self._on_gain)
+        self.sl_gain = toga.Slider(min=0, max=100, value=s.get("gain", 50), on_release=self._on_gain)
         android.set_description(self.sl_gain, "Mikrofonverstärkung")
         self.audio_status = toga.Label("Mikrofon aus", style=Pack(margin_top=8))
         for slider in (self.sl_vox, self.sl_volume, self.sl_gain):
@@ -157,6 +314,29 @@ class TeamTalkVOApp(toga.App):
         )
 
     # ------------------------------------------------------------------
+    # Einstellungen
+    # ------------------------------------------------------------------
+
+    def _load_settings(self) -> dict:
+        try:
+            return json.loads(self._settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_setting(self, key: str, value) -> None:
+        self.settings[key] = value
+        try:
+            self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+            self._settings_path.write_text(json.dumps(self.settings), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _apply_audio_settings(self) -> None:
+        self.client.set_output_volume_percent(float(self.sl_volume.value))
+        self.client.set_input_gain_percent(float(self.sl_gain.value))
+        self.client.set_voice_activation_level(int(self.sl_vox.value))
+
+    # ------------------------------------------------------------------
     # SDK-Ereignisse
     # ------------------------------------------------------------------
 
@@ -164,67 +344,170 @@ class TeamTalkVOApp(toga.App):
         while True:
             try:
                 self.client.pump()
-                if self._lists_dirty:
-                    self._lists_dirty = False
-                    self._refresh_channels()
+                if self._dirty:
+                    self._dirty = False
+                    self._refresh_lists()
             except Exception as exc:
                 self._log(f"Fehler: {exc}")
             await asyncio.sleep(PUMP_INTERVAL)
 
     def _on_tt_event(self, name: str, **data) -> None:
-        if name == "connected":
-            self._set_status("Verbunden, melde an …")
-        elif name == "logged_in":
-            self._set_status("Angemeldet", announce=True)
-            self._set_connected_ui(True)
-            if not self.client.sound_input_ok:
-                self.audio_status.text = "Mikrofon nicht verfügbar – Berechtigung prüfen"
-            if self.client.my_channel_id <= 0:
-                self.client.join_channel(self._root_channel_id())
-        elif name == "connect_failed":
-            self._set_status(f"Verbindung fehlgeschlagen: {data.get('message', '')}", announce=True)
-            self._set_connected_ui(False)
-        elif name == "connection_lost":
-            self._set_status("Verbindung zum Server verloren", announce=True)
-            self._set_connected_ui(False)
-        elif name == "kicked":
-            self._set_status("Vom Server entfernt", announce=True)
-            self._set_connected_ui(False)
-        elif name == "disconnected":
-            self._set_status("Getrennt", announce=True)
-            self._set_connected_ui(False)
-        elif name in ("channels_changed", "users_changed"):
-            self._lists_dirty = True
-        elif name == "user_state":
-            self._lists_dirty = True
-        elif name == "joined_channel":
-            label = self._channel_label(data["channel_id"])
-            android.announce(f"Kanal betreten: {label}")
-            self._lists_dirty = True
-        elif name == "join_failed":
-            msg = f"Kanal betreten fehlgeschlagen: {data.get('message', '')}"
-            self.channel_status.text = msg
-            android.announce(msg)
-        elif name == "user_joined_my_channel":
-            android.announce(f"{data['user'].display_name} ist gekommen")
-            self._lists_dirty = True
-        elif name == "user_left_my_channel":
-            android.announce(f"{data['user'].display_name} ist gegangen")
-            self._lists_dirty = True
-        elif name == "text_message":
-            self._on_text(**data)
-        elif name == "command_error":
-            self._log(f"Serverfehler: {data.get('message', '')}")
-        elif name == "log":
-            self._log(data.get("text", ""))
+        handler = getattr(self, f"_ev_{name}", None)
+        if handler is not None:
+            handler(**data)
+        elif name in ("channels_changed", "users_changed", "user_state", "files_changed"):
+            self._dirty = True
 
-    def _on_text(self, kind: str, sender: str, text: str, own: bool) -> None:
-        prefix = {"private": "Privat von ", "broadcast": "Rundruf von "}.get(kind, "")
-        line = f"{prefix}{sender}: {text}"
+    def _ev_connected(self) -> None:
+        self._set_status("Verbunden, melde an …")
+
+    def _ev_logged_in(self) -> None:
+        self._reconnecting = False
+        name = self.client.server_name or (self._active_server.label if self._active_server else "")
+        self._set_status(f"Angemeldet bei {name}" if name else "Angemeldet", announce=True)
+        info = [f"Server: {name}"] if name else []
+        if self.client.server_version:
+            info.append(f"Version {self.client.server_version}")
+        if self.client.is_admin:
+            info.append("Du bist Administrator")
+        self.server_info.text = ", ".join(info)
+        if self.client.motd:
+            self._log(f"Willkommensnachricht: {self.client.motd}")
+        self._set_connected_ui(True)
+        if not self.client.sound_input_ok:
+            self.audio_status.text = "Mikrofon noch nicht bereit – wird beim Sprechen geöffnet"
+        self._apply_audio_settings()
+
+    def _ev_synced(self) -> None:
+        self._join_after_login()
+        self._dirty = True
+
+    def _join_after_login(self) -> None:
+        if self.client.my_channel_id > 0:
+            return  # Server hat uns bereits in einen Startkanal gesetzt
+        target = 0
+        if self._last_channel_path:
+            for c in self.client.channels.values():
+                if self.client.channel_path(c.id) == self._last_channel_path:
+                    target = c.id
+                    break
+        self.client.join_channel(target or self.client.root_channel_id or self._root_channel_id())
+
+    def _ev_connect_failed(self, message: str = "") -> None:
+        if self._reconnecting:
+            self._set_status(f"Neuer Verbindungsversuch fehlgeschlagen: {message}")
+            self._loop.create_task(self._reconnect_later())
+            return
+        self._set_status(f"Verbindung fehlgeschlagen: {message}", announce=True)
+        self._set_connected_ui(False)
+
+    def _ev_login_failed(self, message: str = "") -> None:
+        self._reconnecting = False
+        self._set_status(f"Anmeldung abgelehnt: {message}", announce=True)
+        self._set_connected_ui(False)
+
+    def _ev_connection_lost(self) -> None:
+        self._set_connected_ui(False)
+        if self.sw_reconnect.value and self._active_server is not None:
+            self._reconnecting = True
+            self._set_status(f"Verbindung verloren – neuer Versuch in {RECONNECT_DELAY} Sekunden",
+                             announce=True)
+            self._loop.create_task(self._reconnect_later())
+        else:
+            self._set_status("Verbindung zum Server verloren", announce=True)
+
+    async def _reconnect_later(self) -> None:
+        await asyncio.sleep(RECONNECT_DELAY)
+        if self._reconnecting and self._active_server is not None and not self.client.logged_in:
+            self._start_connect(self._active_server, reconnect=True)
+
+    def _ev_kicked(self) -> None:
+        self._reconnecting = False
+        self._active_server = None
+        self._set_status("Vom Server geworfen", announce=True)
+        self._set_connected_ui(False)
+
+    def _ev_kicked_from_channel(self) -> None:
+        android.announce("Du wurdest aus dem Kanal geworfen")
+        self._dirty = True
+
+    def _ev_disconnected(self) -> None:
+        self._set_status("Getrennt", announce=True)
+        self._set_connected_ui(False)
+
+    def _ev_joined_channel(self, channel_id: int) -> None:
+        self._last_channel_path = self.client.channel_path(channel_id)
+        label = self._channel_label(channel_id)
+        channel = self.client.channels.get(channel_id)
+        msg = f"Kanal betreten: {label}"
+        if channel and channel.topic:
+            msg += f". Thema: {channel.topic}"
+        android.announce(msg)
+        self._dirty = True
+
+    def _ev_join_failed(self, message: str = "") -> None:
+        msg = f"Kanal betreten fehlgeschlagen: {message}"
+        self.channel_status.text = msg
+        android.announce(msg)
+
+    def _ev_user_joined_my_channel(self, user) -> None:
+        android.announce(f"{user.display_name} ist gekommen")
+        self._dirty = True
+
+    def _ev_user_left_my_channel(self, user) -> None:
+        android.announce(f"{user.display_name} ist gegangen")
+        self._dirty = True
+
+    def _ev_user_logged_in(self, user) -> None:
+        self._log(f"{user.display_name} hat sich angemeldet")
+        self._dirty = True
+
+    def _ev_user_logged_out(self, user) -> None:
+        self._log(f"{user.display_name} hat sich abgemeldet")
+        self._dirty = True
+
+    def _ev_text_message(self, kind: str, sender: str, sender_id: int, text: str, own: bool) -> None:
+        if kind == "private":
+            line = f"Privat {'an' if own else 'von'} {sender}: {text}"
+        elif kind == "broadcast":
+            line = f"Rundruf von {sender}: {text}"
+        else:
+            line = f"{sender}: {text}"
         self._log(line)
         if not own:
             self.chat_last.text = line
             android.announce(line)
+
+    def _ev_command_ok(self, message: str) -> None:
+        self.user_status.text = f"{message}: erledigt"
+
+    def _ev_command_error(self, message: str = "") -> None:
+        self.user_status.text = message
+        self._log(f"Fehler: {message}")
+        android.announce(message)
+
+    def _ev_transfer_progress(self, transfer) -> None:
+        if transfer.size > 0:
+            pct = int(100 * transfer.transferred / transfer.size)
+            direction = "Herunterladen" if transfer.inbound else "Hochladen"
+            self.file_status.text = f"{direction} {transfer.name}: {pct} %"
+
+    def _ev_transfer_finished(self, transfer) -> None:
+        target = self._downloads.pop(transfer.local_path, None)
+        if transfer.inbound and target is not None:
+            self._copy_in_background(lambda: android.copy_file_to_uri(transfer.local_path, target),
+                                     f"Gespeichert: {transfer.name}")
+        elif transfer.inbound:
+            self._file_done(f"Heruntergeladen: {transfer.name}")
+        else:
+            self._file_done(f"Hochgeladen: {transfer.name}")
+
+    def _ev_transfer_failed(self, transfer) -> None:
+        self._downloads.pop(transfer.local_path, None)
+        self._file_done(f"Übertragung fehlgeschlagen: {transfer.name}")
+
+    def _ev_log(self, text: str = "") -> None:
+        self._log(text)
 
     # ------------------------------------------------------------------
     # Anzeige
@@ -237,17 +520,40 @@ class TeamTalkVOApp(toga.App):
 
     def _set_connected_ui(self, connected: bool) -> None:
         self.btn_connect.enabled = not connected
-        self.btn_disconnect.enabled = connected
-        for w in (self.btn_join, self.btn_leave, self.btn_send, self.chat_input, self.btn_ptt):
+        self.btn_disconnect.enabled = connected or self._reconnecting
+        for w in (self.btn_join, self.btn_leave, self.btn_send, self.chat_input, self.btn_ptt,
+                  self.btn_nick, self.btn_status, self.btn_create, self.btn_remove_channel,
+                  self.btn_topic, self.btn_download, self.btn_upload, self.btn_delete_file,
+                  self.btn_pm, self.btn_move, self.btn_kick_channel, self.btn_kick_server,
+                  self.btn_ban, self.btn_broadcast, self.sw_vox):
             w.enabled = connected
-        if not connected:
-            self._ptt_on = False
-            self.btn_ptt.text = "Sprechen ein"
+        if connected:
+            can_broadcast = self.client.has_right(UserRight.USERRIGHT_TEXTMESSAGE_BROADCAST)
+            self.btn_broadcast.enabled = can_broadcast
+            self.f_broadcast.enabled = can_broadcast
+            self.btn_kick_server.enabled = self.client.has_right(UserRight.USERRIGHT_KICK_USERS)
+            self.btn_ban.enabled = self.client.has_right(UserRight.USERRIGHT_BAN_USERS)
+            self.btn_move.enabled = self.client.has_right(UserRight.USERRIGHT_MOVE_USERS)
+            self._refresh_lists()
+        else:
+            if self._ptt_on:
+                self._ptt_on = False
+                self.btn_ptt.text = "Sprechen ein"
+                self.audio_status.text = "Mikrofon aus"
             self.sw_vox.value = False
             self._channel_ids = {}
-            self.channel_choice.items = []
+            self._user_ids = {}
+            self._file_ids = {}
+            self._recipients = {}
+            for sel in (self.channel_choice, self.user_choice, self.file_choice,
+                        self.recipient_choice):
+                sel._tt_labels = []
+                sel.items = []
             self.channel_status.text = "Nicht verbunden"
+            self.channel_topic.text = ""
             self.user_list.value = ""
+            self.user_details.value = ""
+            self.server_info.text = ""
 
     def _log(self, line: str) -> None:
         stamp = datetime.now().strftime("%H:%M")
@@ -264,37 +570,59 @@ class TeamTalkVOApp(toga.App):
         path = self.client.channel_path(channel_id).strip("/")
         return path or ROOT_LABEL
 
-    def _refresh_channels(self) -> None:
+    @staticmethod
+    def _set_items(selection: toga.Selection, mapping: dict, keep_value=None) -> None:
+        """Einträge nur bei Änderung setzen und die bisherige Auswahl erhalten."""
+        labels = list(mapping)
+        if getattr(selection, "_tt_labels", None) == labels:
+            return
+        previous = selection.value
+        selection._tt_labels = labels
+        selection.items = labels
+        if previous in mapping:
+            selection.value = previous
+        elif keep_value is not None:
+            for label, val in mapping.items():
+                if val == keep_value:
+                    selection.value = label
+                    break
+
+    def _refresh_lists(self) -> None:
         if not self.client.logged_in:
             return
-        labels = {}
+        self._refresh_channels()
+        self._refresh_users()
+        self._refresh_files()
+        self._refresh_recipients()
+
+    def _refresh_channels(self) -> None:
+        labels: dict[str, int] = {}
+        entries = []
         for c in self.client.channels.values():
             count = len(self.client.users_in_channel(c.id))
             label = self._channel_label(c.id)
             label += f" ({count})" if count else ""
             label += ", Passwort" if c.password else ""
-            labels[label] = c.id
-        ordered = sorted(labels, key=lambda l: (not l.startswith(ROOT_LABEL), l.lower()))
-        if ordered != list(self._channel_ids):
-            previous = self.channel_choice.value
-            prev_id = self._channel_ids.get(previous) if previous else None
-            self._channel_ids = {l: labels[l] for l in ordered}
-            self.channel_choice.items = ordered
-            target = prev_id or self.client.my_channel_id
-            for label, cid in self._channel_ids.items():
-                if cid == target:
-                    self.channel_choice.value = label
-                    break
+            entries.append((label, c.id))
+        entries.sort(key=lambda e: (not e[0].startswith(ROOT_LABEL), e[0].lower()))
+        for label, cid in entries:
+            _unique(labels, label, cid)
+        prev = self._channel_ids.get(self.channel_choice.value or "")
+        self._channel_ids = labels
+        self._set_items(self.channel_choice, labels, keep_value=prev or self.client.my_channel_id)
 
         my_id = self.client.my_channel_id
         if my_id > 0:
             self.channel_status.text = f"Im Kanal: {self._channel_label(my_id)}"
-            users = self.client.users_in_channel(my_id)
+            channel = self.client.channels.get(my_id)
+            self.channel_topic.text = f"Thema: {channel.topic}" if channel and channel.topic else ""
             lines = []
-            for u in users:
+            for u in self.client.users_in_channel(my_id):
                 extra = []
                 if u.talking:
                     extra.append("spricht")
+                if u.away:
+                    extra.append("abwesend")
                 if u.id == self.client.my_user_id:
                     extra.append("du")
                 if u.status_msg:
@@ -305,20 +633,88 @@ class TeamTalkVOApp(toga.App):
                 self.user_list.value = text
         else:
             self.channel_status.text = "In keinem Kanal"
+            self.channel_topic.text = ""
             self.user_list.value = ""
+
+    def _refresh_users(self) -> None:
+        labels: dict[str, int] = {}
+        users = sorted(self.client.users.values(), key=lambda u: u.display_name.lower())
+        for u in users:
+            if u.id == self.client.my_user_id:
+                continue
+            where = self._channel_label(u.channel_id) if u.channel_id > 0 else "in keinem Kanal"
+            _unique(labels, f"{u.display_name}, {where}", u.id)
+        if not labels:
+            labels = {NO_USER: 0}
+        prev = self._user_ids.get(self.user_choice.value or "")
+        self._user_ids = labels
+        self._set_items(self.user_choice, labels, keep_value=prev)
+        self._show_user_details()
+
+    def _refresh_files(self) -> None:
+        labels: dict[str, int] = {}
+        for f in self.client.files_in_channel(self.client.my_channel_id):
+            _unique(labels, f"{f.name}, {format_size(f.size)}", f.id)
+        if not labels:
+            labels = {NO_FILE: 0}
+        prev = self._file_ids.get(self.file_choice.value or "")
+        self._file_ids = labels
+        self._set_items(self.file_choice, labels, keep_value=prev)
+
+    def _refresh_recipients(self) -> None:
+        labels: dict[str, int] = {TO_CHANNEL: 0}
+        if self.client.has_right(UserRight.USERRIGHT_TEXTMESSAGE_BROADCAST):
+            labels[TO_BROADCAST] = -1
+        for u in sorted(self.client.users.values(), key=lambda u: u.display_name.lower()):
+            if u.id != self.client.my_user_id:
+                _unique(labels, f"Privat an {u.display_name}", u.id)
+        prev = self._recipients.get(self.recipient_choice.value or "")
+        self._recipients = labels
+        self._set_items(self.recipient_choice, labels, keep_value=prev)
+
+    def _selected_user(self):
+        uid = self._user_ids.get(self.user_choice.value or "", 0)
+        return self.client.users.get(uid) if uid else None
+
+    def _show_user_details(self) -> None:
+        u = self._selected_user()
+        if u is None:
+            self.user_details.value = ""
+            return
+        lines = [f"Nickname: {u.display_name}"]
+        if u.username:
+            lines.append(f"Benutzername: {u.username}")
+        lines.append("Kanal: " + (self._channel_label(u.channel_id) if u.channel_id > 0
+                                  else "keiner"))
+        lines.append("Status: " + ("abwesend" if u.away else "online")
+                     + (f", {u.status_msg}" if u.status_msg else ""))
+        if u.talking:
+            lines.append("Spricht gerade")
+        if u.is_admin:
+            lines.append("Administrator")
+        if u.client_name:
+            lines.append(f"Client: {u.client_name}")
+        if u.ip_address:
+            lines.append(f"IP-Adresse: {u.ip_address}")
+        text = "\n".join(lines)
+        if self.user_details.value != text:
+            self.user_details.value = text
 
     # ------------------------------------------------------------------
     # Server
     # ------------------------------------------------------------------
 
     def _refresh_server_choice(self, select: str | None = None) -> None:
-        self.server_choice.items = [NEW_SERVER] + [s.label for s in self.servers.servers]
-        self.server_choice.value = select if select else NEW_SERVER
+        labels = [NEW_SERVER] + [s.label for s in self.servers.servers]
+        self.server_choice.items = labels
+        self.server_choice.value = select if select in labels else NEW_SERVER
 
     def _on_server_chosen(self, widget) -> None:
         server = self.servers.find(widget.value or "")
-        if server is None:
-            return
+        if server is not None:
+            self._fill_form(server)
+
+    def _fill_form(self, server: Server) -> None:
         self.f_name.value = server.name
         self.f_host.value = server.host
         self.f_tcp.value = str(server.tcp_port)
@@ -364,87 +760,324 @@ class TeamTalkVOApp(toga.App):
         self._refresh_server_choice()
         self._set_status(f"Gelöscht: {label}", announce=True)
 
+    def _on_reconnect_setting(self, widget) -> None:
+        if self._ready:
+            self._save_setting("auto_reconnect", bool(widget.value))
+
     # ------------------------------------------------------------------
-    # Aktionen
+    # Verbindung und Status
     # ------------------------------------------------------------------
 
     def _on_connect(self, widget) -> None:
         server = self._server_from_form()
         if server is None:
             return
-        android.request_microphone_permission()
+        self._last_channel_path = ""
+        self._reconnecting = False
+        if self.server_choice.value and self.server_choice.value != NEW_SERVER:
+            self._save_setting("last_server", self.server_choice.value)
+        self._save_setting("last_form", dataclasses.asdict(server))
+        android.request_microphone_permission(self)
+        self._start_connect(server)
+
+    def _start_connect(self, server: Server, reconnect: bool = False) -> None:
+        self._active_server = server
         nick = server.nickname or "Android-Nutzer"
         ok = self.client.connect(server.host, server.tcp_port, server.udp_port, nick,
                                  server.username, server.password, "TeamTalk VO Android",
                                  server.encrypted)
         if ok:
-            self._set_status(f"Verbinde mit {server.host} …", announce=True)
+            prefix = "Verbinde erneut" if reconnect else "Verbinde"
+            self._set_status(f"{prefix} mit {server.host} …", announce=not reconnect)
+            self.btn_connect.enabled = False
+            self.btn_disconnect.enabled = True
         else:
             self._set_status("Verbindung konnte nicht gestartet werden", announce=True)
 
     def _on_disconnect(self, widget) -> None:
+        self._reconnecting = False
+        self._active_server = None
         self.client.disconnect()
+        self._set_status("Getrennt", announce=True)
+        self._set_connected_ui(False)
+
+    def _on_change_nick(self, widget) -> None:
+        nick = (self.f_new_nick.value or "").strip()
+        if nick and self.client.change_nickname(nick):
+            self.f_new_nick.value = ""
+            android.announce(f"Nickname wird geändert in {nick}")
+
+    def _on_change_status(self, widget) -> None:
+        mode = STATUS_AWAY if self.sw_away.value else STATUS_ONLINE
+        if self.client.change_status(mode, (self.f_status_msg.value or "").strip()):
+            android.announce("Status wird gesetzt")
+
+    # ------------------------------------------------------------------
+    # Kanäle
+    # ------------------------------------------------------------------
+
+    def _selected_channel_id(self) -> int | None:
+        return self._channel_ids.get(self.channel_choice.value or "")
+
+    def _on_channel_chosen(self, widget) -> None:
+        cid = self._selected_channel_id()
+        channel = self.client.channels.get(cid) if cid else None
+        if channel and channel.topic and cid != self.client.my_channel_id:
+            android.announce(f"Thema: {channel.topic}")
 
     def _on_join(self, widget) -> None:
-        cid = self._channel_ids.get(self.channel_choice.value or "")
-        if cid is None:
-            return
-        self.client.join_channel(cid, self.f_channel_pw.value or "")
+        cid = self._selected_channel_id()
+        if cid is not None:
+            self.client.join_channel(cid, self.f_channel_pw.value or "")
 
     def _on_leave(self, widget) -> None:
         self.client.leave_channel()
+
+    def _on_create_channel(self, widget) -> None:
+        name = (self.f_new_channel.value or "").strip()
+        if not name:
+            android.announce("Bitte einen Kanalnamen eingeben")
+            return
+        parent = self._selected_channel_id() or self.client.root_channel_id
+        if self.client.create_channel(name, parent, (self.f_new_topic.value or "").strip(),
+                                      self.f_new_pw.value or "", bool(self.sw_permanent.value)):
+            self.f_new_channel.value = ""
+            self.f_new_topic.value = ""
+            self.f_new_pw.value = ""
+            android.announce(f"Kanal {name} wird angelegt")
+
+    def _on_remove_channel(self, widget) -> None:
+        cid = self._selected_channel_id()
+        if cid:
+            self.client.remove_channel(cid)
+
+    def _on_change_topic(self, widget) -> None:
+        my_id = self.client.my_channel_id
+        if my_id > 0 and self.client.update_channel_topic(my_id, (self.f_topic.value or "").strip()):
+            self.f_topic.value = ""
+
+    # ------------------------------------------------------------------
+    # Dateien
+    # ------------------------------------------------------------------
+
+    def _selected_file(self):
+        fid = self._file_ids.get(self.file_choice.value or "", 0)
+        return self.client.files.get(fid) if fid else None
+
+    def _file_done(self, text: str) -> None:
+        self.file_status.text = text
+        self._log(text)
+        android.announce(text)
+
+    def _copy_in_background(self, work, done_text: str, after=None) -> None:
+        """Dateikopien (content:// ↔ Datei) ohne die Oberfläche zu blockieren."""
+        def run():
+            try:
+                work()
+                result = (True, done_text)
+            except Exception as exc:
+                result = (False, f"Kopieren fehlgeschlagen: {exc}")
+            self._loop.call_soon_threadsafe(finish, *result)
+
+        def finish(ok, text):
+            if ok and after is not None:
+                after()
+            else:
+                self._file_done(text)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_download(self, widget) -> None:
+        f = self._selected_file()
+        if f is None:
+            android.announce("Keine Datei ausgewählt")
+            return
+
+        def created(uri):
+            if uri is None:
+                return
+            cache = Path(self.paths.cache) / "downloads"
+            cache.mkdir(parents=True, exist_ok=True)
+            local = str(cache / f"{f.id}_{f.name}")
+            if self.client.download_file(f.id, local) > 0:
+                self._downloads[local] = uri
+                self._file_done(f"Lade {f.name} herunter …")
+            else:
+                self._file_done("Herunterladen nicht möglich")
+
+        android.create_document(self, f.name, created)
+
+    def _on_upload(self, widget) -> None:
+        def picked(uri):
+            if uri is None:
+                return
+            name = android.display_name(uri)
+            cache = Path(self.paths.cache) / "uploads"
+            cache.mkdir(parents=True, exist_ok=True)
+            local = str(cache / name)
+
+            def start_upload():
+                if self.client.upload_file(local):
+                    self._file_done(f"Lade {name} hoch …")
+                else:
+                    self._file_done("Hochladen nicht möglich")
+
+            self._copy_in_background(lambda: android.copy_uri_to_file(uri, local), "",
+                                     after=start_upload)
+
+        android.pick_file(self, picked)
+
+    def _on_delete_file(self, widget) -> None:
+        f = self._selected_file()
+        if f is not None:
+            self.client.delete_file(f.id)
+
+    # ------------------------------------------------------------------
+    # Benutzer
+    # ------------------------------------------------------------------
+
+    def _on_user_chosen(self, widget) -> None:
+        self._show_user_details()
+
+    def _require_user(self):
+        u = self._selected_user()
+        if u is None:
+            android.announce("Kein Benutzer ausgewählt")
+        return u
+
+    def _on_private_message(self, widget) -> None:
+        u = self._require_user()
+        if u is None:
+            return
+        self._refresh_recipients()
+        for label, uid in self._recipients.items():
+            if uid == u.id:
+                self.recipient_choice.value = label
+                break
+        self.tabs.current_tab = "Chat"
+        android.announce(f"Private Nachricht an {u.display_name}")
+
+    def _on_user_mute(self, widget) -> None:
+        u = self._selected_user()
+        if u is not None:
+            self.client.set_user_mute(u.id, bool(widget.value))
+
+    def _on_user_volume(self, widget) -> None:
+        u = self._selected_user()
+        if u is not None:
+            self.client.set_user_volume_percent(u.id, float(widget.value))
+
+    def _on_move_user(self, widget) -> None:
+        u = self._require_user()
+        if u is not None and self.client.my_channel_id > 0:
+            self.client.move_user(u.id, self.client.my_channel_id)
+
+    def _on_kick_channel(self, widget) -> None:
+        u = self._require_user()
+        if u is not None:
+            self.client.kick_from_channel(u.id)
+
+    def _on_kick_server(self, widget) -> None:
+        u = self._require_user()
+        if u is not None:
+            self.client.kick_from_server(u.id)
+
+    def _on_ban(self, widget) -> None:
+        u = self._require_user()
+        if u is not None:
+            self.client.ban_user(u.id)
+
+    def _on_broadcast(self, widget) -> None:
+        text = (self.f_broadcast.value or "").strip()
+        if text and self.client.send_broadcast(text):
+            self.f_broadcast.value = ""
+            android.announce("Rundruf gesendet")
+
+    # ------------------------------------------------------------------
+    # Chat
+    # ------------------------------------------------------------------
 
     def _on_send(self, widget) -> None:
         text = (self.chat_input.value or "").strip()
         if not text:
             return
-        if self.client.send_channel_message(text):
+        target = self._recipients.get(self.recipient_choice.value or TO_CHANNEL, 0)
+        if target == 0:
+            ok = self.client.send_channel_message(text)
+        elif target == -1:
+            ok = self.client.send_broadcast(text)
+        else:
+            ok = self.client.send_private_message(target, text)
+            user = self.client.users.get(target)
+            if ok:
+                self._log(f"Privat an {user.display_name if user else target}: {text}")
+        if ok:
             self.chat_input.value = ""
         else:
             android.announce("Nachricht konnte nicht gesendet werden")
 
-    def _ensure_microphone(self) -> bool:
-        if not android.has_microphone_permission():
-            android.request_microphone_permission()
-            self.audio_status.text = "Bitte Mikrofonzugriff erlauben und erneut versuchen"
-            android.announce(self.audio_status.text)
-            return False
-        self.client.init_sound()
-        if not self.client.sound_input_ok:
-            self.audio_status.text = "Mikrofon konnte nicht geöffnet werden"
-            android.announce(self.audio_status.text)
-            return False
-        return True
+    # ------------------------------------------------------------------
+    # Audio
+    # ------------------------------------------------------------------
+
+    def _with_microphone(self, action) -> None:
+        """action() ausführen, sobald Mikrofon-Berechtigung und Gerät bereit sind."""
+        def granted(ok: bool):
+            if not ok:
+                self.audio_status.text = "Mikrofonzugriff verweigert – in den App-Einstellungen erlauben"
+                android.announce(self.audio_status.text)
+                return
+            self.client.init_sound()
+            if not self.client.sound_input_ok:
+                self.audio_status.text = "Mikrofon konnte nicht geöffnet werden"
+                android.announce(self.audio_status.text)
+                return
+            action()
+
+        android.request_microphone_permission(self, granted)
 
     def _on_ptt(self, widget) -> None:
-        if not self._ptt_on and not self._ensure_microphone():
-            return
-        self._ptt_on = not self._ptt_on
-        self.client.enable_voice_transmission(self._ptt_on)
-        self.btn_ptt.text = "Sprechen aus" if self._ptt_on else "Sprechen ein"
-        self.audio_status.text = "Mikrofon an" if self._ptt_on else "Mikrofon aus"
+        if self._ptt_on:
+            self._set_ptt(False)
+        else:
+            self._with_microphone(lambda: self._set_ptt(True))
+
+    def _set_ptt(self, on: bool) -> None:
+        self._ptt_on = on
+        self.client.enable_voice_transmission(on)
+        self.btn_ptt.text = "Sprechen aus" if on else "Sprechen ein"
+        self.audio_status.text = "Mikrofon an" if on else "Mikrofon aus"
         android.announce(self.audio_status.text)
 
     def _on_vox(self, widget) -> None:
-        if widget.value and not self._ensure_microphone():
-            widget.value = False
+        if not self._ready:
             return
-        self.client.enable_voice_activation(bool(widget.value))
-        self.client.set_voice_activation_level(int(self.sl_vox.value))
-        self.audio_status.text = ("Sprachaktivierung an" if widget.value
-                                  else "Sprachaktivierung aus")
+        if not widget.value:
+            self.client.enable_voice_activation(False)
+            self.audio_status.text = "Sprachaktivierung aus"
+            return
+
+        def enable():
+            self.client.set_voice_activation_level(int(self.sl_vox.value))
+            self.client.enable_voice_activation(True)
+            self.audio_status.text = "Sprachaktivierung an"
+
+        self._with_microphone(enable)
 
     def _on_vox_level(self, widget) -> None:
         self.client.set_voice_activation_level(int(widget.value))
+        self._save_setting("vox_level", int(widget.value))
 
     def _on_mute(self, widget) -> None:
         self.client.set_output_mute(bool(widget.value))
 
     def _on_volume(self, widget) -> None:
         self.client.set_output_volume_percent(float(widget.value))
+        self._save_setting("volume", float(widget.value))
 
     def _on_gain(self, widget) -> None:
         self.client.set_input_gain_percent(float(widget.value))
+        self._save_setting("gain", float(widget.value))
 
 
 def main() -> TeamTalkVOApp:

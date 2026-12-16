@@ -1,6 +1,24 @@
 Changelog
 =========
 
+2026-12-16 (v11.4.0)
+App de Android: funcional, con el SDK real de TeamTalk y APK firmada
+
+- **La app de Android funciona.** La APK anterior no estaba firmada y se
+  cerraba nada más instalarla. La app se ha reescrito y usa el SDK oficial de
+  TeamTalk 5 para Android (de la CI de BearWare). Versión Android 1.6.0.
+- **Funciones:** guardar servidores y conectar (con reconexión automática),
+  entrar, crear y borrar canales, cambiar el tema del canal, chat de canal,
+  mensajes privados y difusión, pulsar para hablar y activación por voz,
+  volumen y ganancia del micrófono, volumen y silencio por usuario, subir y
+  descargar archivos, apodo y estado ausente, mover usuarios, expulsar del
+  canal o del servidor y vetar (según permisos).
+- **TalkBack:** todos los campos, interruptores y controles deslizantes están
+  etiquetados; las líneas de estado se leen automáticamente y se anuncian
+  entradas, salidas y mensajes.
+- **Publicación:** la APK de Android se genera como versión de publicación y
+  se firma; la compilación descarga el SDK por sí misma.
+
 2026-10-14 (v11.3.0)
 Nuevos temas de sonido: Moderno (predeterminado), Halloween y Navidad
 
