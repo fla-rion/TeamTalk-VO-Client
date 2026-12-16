@@ -27,6 +27,7 @@ SECTIONS = [
     "Aussprache",
     "Verlauf und Statistik",
     "Verwaltung",
+    "Geräte-Sync",
     "Update, Sicherung und Info",
 ]
 STEREO_MODES = {"Beide Ohren": "both", "Nur links": "left", "Nur rechts": "right"}
@@ -151,6 +152,7 @@ class MoreMixin:
             "Aussprache": self._build_pronunciation,
             "Verlauf und Statistik": self._build_history,
             "Verwaltung": self._build_admin,
+            "Geräte-Sync": self._build_sync,
             "Update, Sicherung und Info": self._build_backup,
         }
         self._more_builders = builders
@@ -188,6 +190,7 @@ class MoreMixin:
             "Aussprache": self._refresh_pronunciation,
             "Verlauf und Statistik": self._refresh_history,
             "Verwaltung": self._refresh_admin,
+            "Geräte-Sync": self._refresh_sync,
             "Audio erweitert": self._refresh_audio_plus,
         }.get(name)
         if refresher is not None and name in self._more_panels:
@@ -279,7 +282,11 @@ class MoreMixin:
             labels.append(label)
         set_choices(self.ct_op_user, labels)
         marks = self.bookmarks.for_server(self._server_key())
-        self._ct_marks = {f"{b['name']}: {b['path'] or core_root()}": b for b in marks}
+        # Lesezeichen vom Desktop-Client (per Sync) kennen nur die Kanal-ID
+        marks += [b for b in self.settings.get("desktop_bookmarks", [])
+                  if isinstance(b, dict) and b.get("server_key") in ("", self._server_key(), None)
+                  and b.get("channel_id")]
+        self._ct_marks = {f"{b['name']}: {b.get('path') or core_root()}": b for b in marks}
         set_choices(self.ct_bookmarks, list(self._ct_marks))
         ch = self._ct_channel()
         if ch is not None:
@@ -366,8 +373,9 @@ class MoreMixin:
         if not mark or not self._need_connection():
             self._more_say("Kein Lesezeichen ausgewählt")
             return
-        cid = self.client.channel_id_for_path(mark["path"])
-        if cid:
+        cid = int(mark["channel_id"]) if mark.get("channel_id") else \
+            self.client.channel_id_for_path(mark.get("path", ""))
+        if cid and cid in self.client.channels:
             self.client.join_channel(cid)
             self._more_say(f"Springe zu {mark['name']}")
         else:

@@ -195,3 +195,40 @@ def test_shortcuts():
     seen = {(k, tuple(sorted(m))) for k, m, _, _ in core.SHORTCUTS}
     assert len(seen) == len(core.SHORTCUTS)
     assert "Strg plus Leertaste: Sprechen (halten oder umschalten)" in core.shortcut_help()
+
+
+def test_sync_payload_roundtrip():
+    servers = [{"name": "A", "host": "a.de", "tcp_port": 1, "udp_port": 1, "password": "geheim",
+                "channel_password": "x", "join_code": "jc", "nickname": "N"}]
+    settings = {"rules": [{"event": "chat_message", "action": "none"}],
+                "pron_rules": [{"find": "tt", "replace": "Team Talk"},
+                               {"find": "x+", "replace": "y", "use_regex": True}],
+                "status_templates": ["Mittag"]}
+    pl = core.build_sync_payload("dev", settings, servers, now=100.0)
+    assert pl["version"] == 1 and pl["sender_id"] == "dev" and pl["timestamp"] == 100.0
+    assert "password" not in json.dumps(pl["server_profiles"]) and pl["server_profiles"][0]["joincode"] == "jc"
+    assert pl["tts"]["pronunciation_dict"] == {"tt": "Team Talk"}
+    assert "channel_bookmarks" not in pl  # nichts Vorhandenes → nichts senden
+    empty = core.build_sync_payload("dev", {}, [], now=1.0)
+    assert set(empty) == {"version", "sender_id", "timestamp", "what"}
+    off = core.build_sync_payload("dev", settings, servers, what={"notifications": True}, now=1.0)
+    assert "server_profiles" not in off and "notifications" in off
+
+    other_settings, other_servers = {}, [{"host": "a.de", "tcp_port": 1, "password": "mein"}]
+    desktop = {"server_profiles": [{"host": "a.de", "tcp_port": 1, "name": "dup", "password": "böse"},
+                                   {"host": "b.de", "tcp_port": "5", "name": "B", "client_name": "TT",
+                                    "joincode": "j", "elevenlabs_api_key": "KEY"}, {"name": "ohne host"}],
+               "notifications": {"notification_rules": [{"event": "", "action": "tts"}]},
+               "tts": {"pronunciation_dict": {"vo": "VoiceOver"}},
+               "channel_bookmarks": [{"name": "k", "channel_id": 3, "server_key": "s"}],
+               "status_templates": ["Weg", 5]}
+    changes = core.apply_sync_payload(desktop, other_settings, other_servers)
+    assert len(other_servers) == 2 and other_servers[0]["password"] == "mein"
+    assert other_servers[1] == {"name": "B", "host": "b.de", "tcp_port": 5, "udp_port": 5,
+                                "client_name": "TT", "join_code": "j"}
+    assert other_settings["rules"][0]["action"] == "tts" and other_settings["pron_rules"][0]["find"] == "vo"
+    assert other_settings["desktop_bookmarks"][0]["channel_id"] == 3
+    assert other_settings["status_templates"] == ["Weg", "5"] and len(changes) == 5
+    # Doppeltes Anwenden fügt nichts hinzu
+    core.apply_sync_payload(desktop, other_settings, other_servers)
+    assert len(other_servers) == 2 and len(other_settings["pron_rules"]) == 1

@@ -393,3 +393,35 @@ def install_key_handler(callback: Callable[[int, int, int, int], bool]) -> bool:
 
 KEY_ACTION_DOWN = 0
 KEY_ACTION_UP = 1
+
+
+# ----------------------------------------------------------------------
+# Gerät und WLAN
+# ----------------------------------------------------------------------
+
+_multicast_lock = None
+
+
+def device_name() -> str:
+    try:
+        Build = jclass("android.os.Build")
+        return f"{Build.MANUFACTURER} {Build.MODEL}".strip()
+    except Exception:
+        return "Android"
+
+
+def multicast(enable: bool) -> None:
+    """Android filtert mDNS-Pakete ohne diese Sperre; nötig für die Geräte-Suche im WLAN."""
+    global _multicast_lock
+    try:
+        Context = jclass("android.content.Context")
+        if enable and _multicast_lock is None:
+            wifi = _activity().getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+            _multicast_lock = wifi.createMulticastLock("TeamTalkVO:mdns")
+            _multicast_lock.setReferenceCounted(False)
+            _multicast_lock.acquire()
+        elif not enable and _multicast_lock is not None:
+            _multicast_lock.release()
+            _multicast_lock = None
+    except Exception:
+        pass

@@ -15,7 +15,7 @@ sources = ["src/teamtalk_vo"]
 requires = []
 
 [tool.briefcase.app.teamtalk-vo.android]
-requires = ["toga-android~=0.6.0", "yt-dlp"]
+requires = ["toga-android~=0.6.0", "yt-dlp", "zeroconf"]
 # Material-3-Theme: Toga 0.6 nutzt Material-Widgets (z. B. MaterialSwitch);
 # folgt dem Hell-/Dunkelmodus des Systems.
 base_theme = "Theme.Material3.DayNight"
@@ -45,4 +45,7 @@ dependencies {
 "android.permission.VIBRATE" = "Benachrichtigungen"
 "android.permission.POST_NOTIFICATIONS" = "Hinweise auf Nachrichten"
 "android.permission.WAKE_LOCK" = "Verbindung im Hintergrund halten"
+"android.permission.ACCESS_WIFI_STATE" = "Geräte im WLAN finden"
+"android.permission.CHANGE_WIFI_MULTICAST_STATE" = "Geräte im WLAN finden"
+"android.permission.ACCESS_NETWORK_STATE" = "Netzwerkstatus"
 "android.permission.REQUEST_INSTALL_PACKAGES" = "Updates installieren"

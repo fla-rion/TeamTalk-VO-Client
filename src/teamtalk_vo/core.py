@@ -737,3 +737,87 @@ def shortcut_label(key: str, mods: str) -> str:
 
 def shortcut_help() -> List[str]:
     return [f"{shortcut_label(k, m)}: {d}" for k, m, _, d in SHORTCUTS]
+
+
+# ----------------------------------------------------------------------
+# Geräte-Sync: Nutzdaten (Format des Desktop-Clients, Version 1)
+# ----------------------------------------------------------------------
+
+SYNC_WHAT = {"server_profiles": "Serverliste (ohne Passwörter)",
+             "notifications": "Benachrichtigungsregeln",
+             "tts": "Aussprache-Wörterbuch",
+             "status": "Statusvorlagen und Lesezeichen"}
+_SYNC_SERVER_KEYS = ("name", "host", "tcp_port", "udp_port", "nickname", "username", "encrypted",
+                     "client_name", "channel")
+
+
+def build_sync_payload(device_id: str, settings: dict, servers: List[dict],
+                       what: Optional[Dict[str, bool]] = None, now: Optional[float] = None) -> dict:
+    """Leere Listen werden bewusst nie gesendet, damit der Desktop nichts verliert."""
+    what = {k: True for k in SYNC_WHAT} if what is None else what
+    payload: dict = {"version": 1, "sender_id": device_id,
+                     "timestamp": time.time() if now is None else now, "what": what}
+    if what.get("server_profiles") and servers:
+        profiles = []
+        for s in servers:
+            p = {k: s[k] for k in _SYNC_SERVER_KEYS if k in s}
+            if s.get("join_code"):
+                p["joincode"] = s["join_code"]
+            profiles.append(p)
+        payload["server_profiles"] = profiles
+    if what.get("notifications") and settings.get("rules"):
+        payload["notifications"] = {"notification_rules": list(settings["rules"])}
+    if what.get("tts"):
+        simple = {r["find"]: r.get("replace", "") for r in settings.get("pron_rules", [])
+                  if r.get("find") and not r.get("use_regex") and r.get("enabled", True)}
+        if simple:
+            payload["tts"] = {"pronunciation_dict": simple}
+    if what.get("status"):
+        if settings.get("desktop_bookmarks"):
+            payload["channel_bookmarks"] = list(settings["desktop_bookmarks"])
+        if settings.get("status_templates"):
+            payload["status_templates"] = list(settings["status_templates"])
+    return payload
+
+
+def apply_sync_payload(payload: dict, settings: dict, servers: List[dict]) -> List[str]:
+    """Wendet empfangene Daten an (Einstellungen und Serverliste werden verändert).
+
+    Gibt eine Liste lesbarer Änderungen zurück. Passwörter werden nie überschrieben."""
+    changes: List[str] = []
+    new_servers = 0
+    existing = {f"{s.get('host', '')}:{s.get('tcp_port', 0)}" for s in servers}
+    for p in payload.get("server_profiles", []) or []:
+        if not isinstance(p, dict) or not p.get("host"):
+            continue
+        key = f"{p['host']}:{_int(p.get('tcp_port'), 10333)}"
+        if key in existing:
+            continue
+        entry = {k: p[k] for k in _SYNC_SERVER_KEYS if k in p}
+        entry["tcp_port"] = _int(p.get("tcp_port"), 10333)
+        entry["udp_port"] = _int(p.get("udp_port"), entry["tcp_port"])
+        entry["join_code"] = str(p.get("joincode", ""))
+        servers.append(entry)
+        existing.add(key)
+        new_servers += 1
+    if new_servers:
+        changes.append(f"{new_servers} neue Server")
+    rules = (payload.get("notifications") or {}).get("notification_rules")
+    if isinstance(rules, list):
+        settings["rules"] = [r for r in rules if isinstance(r, dict)]
+        changes.append("Benachrichtigungsregeln")
+    pron = (payload.get("tts") or {}).get("pronunciation_dict")
+    if isinstance(pron, dict) and pron:
+        have = {r.get("find") for r in settings.get("pron_rules", [])}
+        added = [{"find": k, "replace": str(v), "whole_word": False, "use_regex": False,
+                  "case_sensitive": True, "enabled": True} for k, v in pron.items() if k and k not in have]
+        if added:
+            settings["pron_rules"] = list(settings.get("pron_rules", [])) + added
+            changes.append(f"{len(added)} Ausspracheregeln")
+    if isinstance(payload.get("channel_bookmarks"), list):
+        settings["desktop_bookmarks"] = payload["channel_bookmarks"]
+        changes.append("Lesezeichen")
+    if isinstance(payload.get("status_templates"), list):
+        settings["status_templates"] = [str(t) for t in payload["status_templates"]]
+        changes.append("Statusvorlagen")
+    return changes

@@ -34,6 +34,18 @@ Android-App: Funktionsumfang des Desktop-Clients übernommen
   IP-Sperre.
 - **Sicherung:** Einstellungen, Server, Lesezeichen und Notizen sichern und
   wiederherstellen (Passwörter nur auf Wunsch).
+- **Streaming:** Webradio (Suche im Radio-Verzeichnis, Favoriten, .pls/.m3u),
+  Podcasts (RSS, Favoriten), Web-Adressen (YouTube, SoundCloud, Twitch,
+  Bandcamp, Vimeo, Mixcloud über yt-dlp) und eine Playlist mit Zufall und
+  Wiederholen; Pause, Springen, nächster/vorheriger Titel.
+- **Geräte-Sync:** wie am Desktop mit Kopplungscode, HMAC-Signatur und mDNS;
+  funktioniert auch mit dem Desktop-Client (Serverliste ohne Passwörter,
+  Benachrichtigungsregeln, Aussprache, Statusvorlagen, Lesezeichen).
+- **Tastatur:** Strg+Leertaste zum Sprechen (halten oder umschalten),
+  Strg+M/V/Pfeile für Ton und Mikrofon, Strg+1 bis 5 für die Reiter, Alt+1 bis 9
+  für Lesezeichen, Medientasten fürs Streaming, F1 liest alle Kürzel vor.
+- **Updater:** sucht beim Start in den GitHub-Releases, lädt die APK über den
+  Android-Download-Manager und startet die Installation.
 - Die reine Logik steht in `src/teamtalk_vo/core.py` und ist mit
   `tests/test_android_core.py` getestet.
 

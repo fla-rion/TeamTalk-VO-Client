@@ -24,6 +24,7 @@ from .more import MoreMixin
 from .servers import Server, ServerList
 from .keys import KeysMixin
 from .streaming_ui import StreamingMixin
+from .sync_ui import SyncMixin
 from .tt import (STATUS_AWAY, STATUS_ONLINE, Subscription, TeamTalkClient, UserRight,
                  format_size)
 
@@ -58,7 +59,7 @@ def _unique(labels: dict, label: str, value) -> None:
     labels[label] = value
 
 
-class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
+class TeamTalkVOApp(KeysMixin, SyncMixin, StreamingMixin, MoreMixin, toga.App):
     # ------------------------------------------------------------------
     # Aufbau
     # ------------------------------------------------------------------
@@ -70,6 +71,7 @@ class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
         self.settings = self._load_settings()
         self._init_features()
         self._init_streaming()
+        self._init_sync()
         self.client = TeamTalkClient(self._on_tt_event)
         self._channel_ids: dict[str, int] = {}
         self._user_ids: dict[str, int] = {}
@@ -114,6 +116,7 @@ class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
         """Läuft, sobald die echte Ereignisschleife aktiv ist."""
         self._loop = asyncio.get_running_loop()
         self._install_keys()
+        self._start_sync_if_enabled()
         link = android.incoming_link()
         if link:
             self._import_text(link)
@@ -163,6 +166,9 @@ class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
         self.f_status_msg = toga.TextInput(placeholder="Statusnachricht", style=Pack(flex=1))
         android.set_description(self.f_status_msg, "Statusnachricht")
         self.btn_status = toga.Button("Status setzen", on_press=self._on_change_status)
+        self.status_template = toga.Selection(items=self.settings.get("status_templates", []) or ["Keine Vorlagen"],
+                                              style=Pack(flex=1))
+        android.set_description(self.status_template, "Statusvorlage")
 
         fields = []
         for caption, widget in (("Name", self.f_name), ("Server", self.f_host),
@@ -198,6 +204,10 @@ class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
             _row(self.sw_away),
             _row(self.f_status_msg),
             _row(self.btn_status),
+            _row(self.status_template),
+            _row(toga.Button("Vorlage übernehmen", on_press=self._on_template_use, style=Pack(flex=1)),
+                 toga.Button("Text als Vorlage merken", on_press=self._on_template_save,
+                             style=Pack(flex=1))),
         )
 
     def _build_channels(self) -> toga.Box:
@@ -944,6 +954,20 @@ class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
         if nick and self.client.change_nickname(nick):
             self.f_new_nick.value = ""
             android.announce(f"Nickname wird geändert in {nick}")
+
+    def _on_template_use(self, widget) -> None:
+        text = self.status_template.value or ""
+        if text and text != "Keine Vorlagen":
+            self.f_status_msg.value = text
+
+    def _on_template_save(self, widget) -> None:
+        text = (self.f_status_msg.value or "").strip()
+        templates = [t for t in self.settings.get("status_templates", []) if t != text]
+        if text:
+            templates.append(text)
+            self._save_setting("status_templates", templates)
+            self.status_template.items = templates
+            android.announce("Vorlage gemerkt")
 
     def _on_change_status(self, widget) -> None:
         mode = STATUS_AWAY if self.sw_away.value else STATUS_ONLINE
