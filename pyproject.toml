@@ -15,7 +15,7 @@ sources = ["src/teamtalk_vo"]
 requires = []
 
 [tool.briefcase.app.teamtalk-vo.android]
-requires = ["toga-android~=0.6.0"]
+requires = ["toga-android~=0.6.0", "yt-dlp"]
 # Material-3-Theme: Toga 0.6 nutzt Material-Widgets (z. B. MaterialSwitch);
 # folgt dem Hell-/Dunkelmodus des Systems.
 base_theme = "Theme.Material3.DayNight"

@@ -21,6 +21,7 @@ SECTIONS = [
     "Kanal-Werkzeuge",
     "Chat-Werkzeuge",
     "Medien und Aufnahme",
+    "Streaming",
     "Audio erweitert",
     "Benachrichtigungen",
     "Aussprache",
@@ -144,6 +145,7 @@ class MoreMixin:
             "Kanal-Werkzeuge": self._build_channel_tools,
             "Chat-Werkzeuge": self._build_chat_tools,
             "Medien und Aufnahme": self._build_media,
+            "Streaming": self._build_streaming,
             "Audio erweitert": self._build_audio_plus,
             "Benachrichtigungen": self._build_notifications,
             "Aussprache": self._build_pronunciation,
@@ -181,6 +183,7 @@ class MoreMixin:
             "Kanal-Werkzeuge": self._refresh_channel_tools,
             "Chat-Werkzeuge": self._refresh_chat_tools,
             "Medien und Aufnahme": self._refresh_media,
+            "Streaming": self._refresh_streaming,
             "Benachrichtigungen": self._refresh_notifications,
             "Aussprache": self._refresh_pronunciation,
             "Verlauf und Statistik": self._refresh_history,
@@ -656,6 +659,7 @@ class MoreMixin:
         from .tt import MediaFileStatus
         if status == MediaFileStatus.MFS_FINISHED:
             self._more_say(f"Streaming von {name} beendet")
+            self._stream_finished()
         elif status == MediaFileStatus.MFS_ERROR:
             self._more_say("Streaming fehlgeschlagen")
         if "Medien und Aufnahme" in self._more_panels:

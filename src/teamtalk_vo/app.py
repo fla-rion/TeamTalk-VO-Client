@@ -22,6 +22,7 @@ from toga.style.pack import COLUMN, ROW
 from . import android, core
 from .more import MoreMixin
 from .servers import Server, ServerList
+from .streaming_ui import StreamingMixin
 from .tt import (STATUS_AWAY, STATUS_ONLINE, Subscription, TeamTalkClient, UserRight,
                  format_size)
 
@@ -56,7 +57,7 @@ def _unique(labels: dict, label: str, value) -> None:
     labels[label] = value
 
 
-class TeamTalkVOApp(MoreMixin, toga.App):
+class TeamTalkVOApp(StreamingMixin, MoreMixin, toga.App):
     # ------------------------------------------------------------------
     # Aufbau
     # ------------------------------------------------------------------
@@ -67,6 +68,7 @@ class TeamTalkVOApp(MoreMixin, toga.App):
         self._settings_path = data / "settings.json"
         self.settings = self._load_settings()
         self._init_features()
+        self._init_streaming()
         self.client = TeamTalkClient(self._on_tt_event)
         self._channel_ids: dict[str, int] = {}
         self._user_ids: dict[str, int] = {}

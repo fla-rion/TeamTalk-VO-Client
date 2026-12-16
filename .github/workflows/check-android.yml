@@ -7,7 +7,7 @@ on:
     paths:
       - 'src/teamtalk_vo/**'
       - 'pyproject.toml'
-      - 'tests/test_android_core.py'
+      - 'tests/test_android_*.py'
       - '.github/workflows/*android*.yml'
   workflow_dispatch:
 
@@ -32,7 +32,7 @@ jobs:
         run: |
           pip install pytest pyflakes
           python -m pyflakes src/teamtalk_vo/*.py
-          python -m pytest tests/test_android_core.py -q
+          python -m pytest tests/test_android_*.py -q
       - name: Abhängigkeiten
         run: pip install briefcase
       - name: TeamTalk-Android-SDK holen

@@ -38,6 +38,7 @@ ClientStatistics = jclass("dk.bearware.ClientStatistics")
 AudioFileFormat = jclass("dk.bearware.AudioFileFormat")
 VideoCodec = jclass("dk.bearware.VideoCodec")
 MediaFileStatus = jclass("dk.bearware.MediaFileStatus")
+MediaFilePlayback = jclass("dk.bearware.MediaFilePlayback")
 
 SOUND_DEVICE = SoundDeviceConstants.TT_SOUNDDEVICE_ID_OPENSLES_DEFAULT
 # Lange Textnachrichten teilt das SDK in Stücke dieser Länge.
@@ -204,6 +205,9 @@ class TeamTalkClient:
         self.bans: List[BanInfo] = []
         self.recording = False
         self.streaming = False
+        self.stream_elapsed = 0
+        self.stream_duration = 0
+        self.stream_paused = False
 
     # ------------------------------------------------------------------
     # Verbindung
@@ -623,9 +627,23 @@ class TeamTalkClient:
         self.streaming = ok
         return ok
 
+    def update_stream(self, paused: bool, offset_ms: int) -> bool:
+        """Pause setzen oder zu einer Position springen (nur bei Dateien, nicht bei Radio)."""
+        pb = MediaFilePlayback()
+        pb.bPaused = bool(paused)
+        pb.uOffsetMSec = max(0, int(offset_ms))
+        try:
+            ok = bool(self._tt.updateStreamingMediaFileToChannel(pb, VideoCodec()))
+        except Exception:
+            return False
+        if ok:
+            self.stream_paused = bool(paused)
+        return ok
+
     def stop_stream(self) -> None:
         self._tt.stopStreamingMediaFileToChannel()
         self.streaming = False
+        self.stream_paused = False
 
     # ------------------------------------------------------------------
     # Dateien
@@ -784,9 +802,16 @@ class TeamTalkClient:
         elif ev == CE.CLIENTEVENT_STREAM_MEDIAFILE:
             status = int(m.mediafileinfo.nStatus)
             name = _str(m.mediafileinfo.szFileName)
+            self.stream_elapsed = int(m.mediafileinfo.uElapsedMSec)
+            self.stream_duration = int(m.mediafileinfo.uDurationMSec)
+            if status == MediaFileStatus.MFS_PAUSED:
+                self.stream_paused = True
+            elif status in (MediaFileStatus.MFS_STARTED, MediaFileStatus.MFS_PLAYING):
+                self.stream_paused = False
             if status in (MediaFileStatus.MFS_FINISHED, MediaFileStatus.MFS_ABORTED,
                           MediaFileStatus.MFS_ERROR, MediaFileStatus.MFS_CLOSED):
                 self.streaming = False
+                self.stream_paused = False
             self._on_event("stream_status", status=status, name=name,
                            duration=int(m.mediafileinfo.uDurationMSec),
                            elapsed=int(m.mediafileinfo.uElapsedMSec))
