@@ -180,3 +180,18 @@ def test_updater_picks_newest_android_release():
     assert core.check_for_update("v11.10.0", lambda url: data) is None
     assert core.newest_android_release("kaputt") is None
     assert core.newest_android_release(json.dumps([rel("v1.0.0", asset=False)])) is None
+
+
+def test_shortcuts():
+    assert core.find_shortcut(62, core.KEY_CTRL) == "ptt"
+    assert core.find_shortcut(62, 0) is None
+    assert core.find_shortcut(62, core.KEY_CTRL | 0x100000) == "ptt"  # Num-Lock stört nicht
+    assert core.find_shortcut(19, core.KEY_CTRL) == "volume_up"
+    assert core.find_shortcut(19, core.KEY_CTRL | core.KEY_SHIFT) == "gain_up"
+    assert core.find_shortcut(8, core.KEY_CTRL) == "tab_1" and core.find_shortcut(8, core.KEY_ALT) == "bookmark_1"
+    assert core.find_shortcut(85, 0) == "stream_pause" and core.find_shortcut(131, 0) == "help"
+    assert core.find_shortcut(29, core.KEY_CTRL) is None  # Strg+A ist nicht belegt
+    # jede Kombination ist eindeutig
+    seen = {(k, tuple(sorted(m))) for k, m, _, _ in core.SHORTCUTS}
+    assert len(seen) == len(core.SHORTCUTS)
+    assert "Strg plus Leertaste: Sprechen (halten oder umschalten)" in core.shortcut_help()

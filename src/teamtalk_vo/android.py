@@ -355,3 +355,41 @@ def open_install_settings(app) -> None:
         app._impl.start_activity(intent, on_complete=lambda c, d: None)
     except Exception:
         pass
+
+
+# ----------------------------------------------------------------------
+# Hardware-Tastatur
+# ----------------------------------------------------------------------
+
+_key_listener = None
+
+
+def install_key_handler(callback: Callable[[int, int, int, int], bool]) -> bool:
+    """Tasten, die kein Eingabefeld verbraucht, an callback(keycode, meta, action, repeat) geben.
+
+    Nutzt den „Unhandled Key Event Listener“ (Android 9 und neuer); Strg-Kombinationen
+    und Medientasten erreichen ihn auch dann, wenn ein Textfeld den Fokus hat.
+    """
+    global _key_listener
+    try:
+        from java import dynamic_proxy
+        Listener = jclass("android.view.ViewTreeObserver$OnUnhandledKeyEventListener")
+
+        class _Listener(dynamic_proxy(Listener)):
+            def onUnhandledKeyEvent(self, view, event):
+                try:
+                    return bool(callback(int(event.getKeyCode()), int(event.getMetaState()),
+                                         int(event.getAction()), int(event.getRepeatCount())))
+                except Exception:
+                    return False
+
+        _key_listener = _Listener()
+        _activity().getWindow().getDecorView().getViewTreeObserver() \
+            .addOnUnhandledKeyEventListener(_key_listener)
+        return True
+    except Exception:
+        return False
+
+
+KEY_ACTION_DOWN = 0
+KEY_ACTION_UP = 1

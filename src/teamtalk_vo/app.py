@@ -22,6 +22,7 @@ from toga.style.pack import COLUMN, ROW
 from . import android, core
 from .more import MoreMixin
 from .servers import Server, ServerList
+from .keys import KeysMixin
 from .streaming_ui import StreamingMixin
 from .tt import (STATUS_AWAY, STATUS_ONLINE, Subscription, TeamTalkClient, UserRight,
                  format_size)
@@ -57,7 +58,7 @@ def _unique(labels: dict, label: str, value) -> None:
     labels[label] = value
 
 
-class TeamTalkVOApp(StreamingMixin, MoreMixin, toga.App):
+class TeamTalkVOApp(KeysMixin, StreamingMixin, MoreMixin, toga.App):
     # ------------------------------------------------------------------
     # Aufbau
     # ------------------------------------------------------------------
@@ -112,6 +113,7 @@ class TeamTalkVOApp(StreamingMixin, MoreMixin, toga.App):
     async def on_running(self) -> None:
         """Läuft, sobald die echte Ereignisschleife aktiv ist."""
         self._loop = asyncio.get_running_loop()
+        self._install_keys()
         link = android.incoming_link()
         if link:
             self._import_text(link)
@@ -600,6 +602,7 @@ class TeamTalkVOApp(StreamingMixin, MoreMixin, toga.App):
         self._say(event, line, user=sender, message=text,
                   background_title=("Private Nachricht" if kind == "private" else ""))
         if kind == "private":
+            self._last_private_sender = sender_id
             me = self.client.users.get(self.client.my_user_id)
             away = bool(me and me.away)
             if self.autoreply.should_reply(sender_id, bool(self.settings.get("auto_reply_enabled")), away):

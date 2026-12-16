@@ -663,3 +663,77 @@ def check_for_update(current_tag: str, fetch: Callable[[str], str]) -> Optional[
     """Liefert das neuere Release oder None. Blockiert – nur im Hintergrund-Thread aufrufen."""
     info = newest_android_release(fetch(RELEASES_API))
     return info if update_available(current_tag, info) else None
+
+
+# ----------------------------------------------------------------------
+# Tastenkürzel (Hardware-Tastatur)
+# ----------------------------------------------------------------------
+
+# Android-KeyEvent-Werte (stabil seit API 1)
+KEY_SHIFT, KEY_ALT, KEY_CTRL = 0x1, 0x2, 0x1000
+_KEYCODES = {"SPACE": 62, "UP": 19, "DOWN": 20, "LEFT": 21, "RIGHT": 22, "F1": 131,
+             "PLAY_PAUSE": 85, "STOP": 86, "NEXT": 87, "PREVIOUS": 88}
+_KEYCODES.update({chr(c): 29 + (c - 65) for c in range(65, 91)})   # A=29 … Z=54
+_KEYCODES.update({str(d): 7 + d for d in range(10)})                 # 0=7 … 9=16
+
+# (Taste, Umschalter, Aktion, Beschreibung) – Umschalter: c=Strg, a=Alt, s=Umschalt
+SHORTCUTS = [
+    ("SPACE", "c", "ptt", "Sprechen (halten oder umschalten)"),
+    ("M", "c", "mute_all", "Alle stummschalten ein oder aus"),
+    ("UP", "c", "volume_up", "Lautstärke lauter"),
+    ("DOWN", "c", "volume_down", "Lautstärke leiser"),
+    ("UP", "cs", "gain_up", "Mikrofonverstärkung höher"),
+    ("DOWN", "cs", "gain_down", "Mikrofonverstärkung niedriger"),
+    ("V", "c", "vox", "Sprachaktivierung ein oder aus"),
+    ("1", "c", "tab_1", "Reiter Verbindung"),
+    ("2", "c", "tab_2", "Reiter Kanäle"),
+    ("3", "c", "tab_3", "Reiter Chat"),
+    ("4", "c", "tab_4", "Reiter Audio"),
+    ("5", "c", "tab_5", "Reiter Mehr"),
+    ("L", "c", "focus_chat", "Zum Chat, Nachricht schreiben"),
+    ("R", "c", "reply", "Dem letzten Absender privat antworten"),
+    ("T", "c", "talk_time", "Redezeit ansagen"),
+    ("I", "c", "status", "Status, Kanal und Benutzer ansagen"),
+    ("U", "c", "users", "Benutzer im Kanal ansagen"),
+    ("W", "c", "leave", "Kanal verlassen"),
+    ("P", "c", "stream_pause", "Streaming pausieren oder fortsetzen"),
+    ("RIGHT", "c", "stream_forward", "Streaming 10 Sekunden vor"),
+    ("LEFT", "c", "stream_back", "Streaming 10 Sekunden zurück"),
+    ("N", "c", "stream_next", "Nächster Titel"),
+    ("B", "c", "stream_prev", "Vorheriger Titel"),
+    ("S", "c", "stream_stop", "Streaming beenden"),
+    ("F", "c", "chat_search", "Chat durchsuchen"),
+    ("O", "c", "record", "Aufnahme starten oder beenden"),
+    ("F1", "", "help", "Tastenkürzel vorlesen"),
+    ("PLAY_PAUSE", "", "stream_pause", "Medientaste Wiedergabe oder Pause"),
+    ("STOP", "", "stream_stop", "Medientaste Stopp"),
+    ("NEXT", "", "stream_next", "Medientaste nächster Titel"),
+    ("PREVIOUS", "", "stream_prev", "Medientaste vorheriger Titel"),
+] + [(str(d), "a", f"bookmark_{d}", f"Zum Lesezeichen {d} springen") for d in range(1, 10)]
+
+
+def _mods_of(letters: str) -> int:
+    return (KEY_CTRL if "c" in letters else 0) | (KEY_ALT if "a" in letters else 0) | \
+        (KEY_SHIFT if "s" in letters else 0)
+
+
+def find_shortcut(keycode: int, meta_state: int) -> Optional[str]:
+    """Aktion zu einer Taste. Es müssen genau die geforderten Umschalter gedrückt sein
+    (Strg, Alt, Umschalt); andere Meta-Bits wie Num-Lock werden ignoriert."""
+    pressed = meta_state & (KEY_CTRL | KEY_ALT | KEY_SHIFT)
+    for key, mods, action, _ in SHORTCUTS:
+        if _KEYCODES.get(key) == keycode and _mods_of(mods) == pressed:
+            return action
+    return None
+
+
+def shortcut_label(key: str, mods: str) -> str:
+    parts = [n for letter, n in (("c", "Strg"), ("a", "Alt"), ("s", "Umschalt")) if letter in mods]
+    names = {"PLAY_PAUSE": "Wiedergabe/Pause", "STOP": "Stopp", "NEXT": "Weiter",
+             "PREVIOUS": "Zurück", "UP": "Pfeil hoch", "DOWN": "Pfeil runter",
+             "LEFT": "Pfeil links", "RIGHT": "Pfeil rechts", "SPACE": "Leertaste"}
+    return " plus ".join(parts + [names.get(key, key)])
+
+
+def shortcut_help() -> List[str]:
+    return [f"{shortcut_label(k, m)}: {d}" for k, m, _, d in SHORTCUTS]

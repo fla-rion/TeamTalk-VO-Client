@@ -679,9 +679,14 @@ class MoreMixin:
                                    on_change=self._on_effects)
         self.sw_3d = toga.Switch("Räumliches Hören (3D-Position nach Benutzer)",
                                  value=s("spatial", False), on_change=self._on_spatial)
-        self.sw_ptt_lock = toga.Switch("Sprechen-Taste: Dauerbetrieb statt Umschalten merken",
-                                       value=s("ptt_toggle", True),
-                                       on_change=lambda w: self._save_setting("ptt_toggle", bool(w.value)))
+        self.sw_ptt_lock = toga.Switch("Tastatur: Sprechen nur solange die Taste gehalten wird",
+                                       value=s("ptt_key_hold", True),
+                                       on_change=lambda w: self._save_setting("ptt_key_hold", bool(w.value)))
+        self.sw_shortcuts = toga.Switch("Tastenkürzel der Hardware-Tastatur",
+                                        value=s("shortcuts", True),
+                                        on_change=lambda w: self._save_setting("shortcuts", bool(w.value)))
+        self.keys_list = display("Tastenkürzel", 220)
+        self.keys_list.value = "\n".join(core.shortcut_help())
         self.sw_keepalive = toga.Switch("Verbindung im Hintergrund wachhalten",
                                         value=s("keep_alive", True), on_change=self._on_keepalive)
         self.pan_user = choice("Benutzer für Stereo-Position")
@@ -699,6 +704,9 @@ class MoreMixin:
             row(self.sw_mic_test), self.level_label,
             heading("Verhalten"),
             row(self.sw_keepalive),
+            heading("Tastatur"),
+            row(self.sw_shortcuts), row(self.sw_ptt_lock),
+            toga.Label("Tastenkürzel (auch mit F1 vorlesbar):"), self.keys_list,
             self.more_status,
         )
 
