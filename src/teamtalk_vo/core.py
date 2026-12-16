@@ -603,3 +603,63 @@ def restore_backup(data_dir: Path, text: str) -> List[str]:
             write_json(Path(data_dir) / name, files[name])
             restored.append(name)
     return restored
+
+
+# ----------------------------------------------------------------------
+# Updater (GitHub-Releases)
+# ----------------------------------------------------------------------
+
+RELEASES_API = "https://api.github.com/repos/fla-rion/TeamTalk-VO-Client/releases?per_page=20"
+APK_SUFFIX = "-android.apk"
+
+
+@dataclass
+class UpdateInfo:
+    tag: str
+    name: str
+    date: str
+    notes: str
+    apk_name: str
+    apk_url: str
+    size: int
+
+
+def version_tuple(text: str) -> tuple:
+    """'v11.4.0' → (11, 4, 0); Unlesbares → ()."""
+    nums = re.findall(r"\d+", text or "")
+    return tuple(int(n) for n in nums[:4])
+
+
+def newest_android_release(releases_json: str) -> Optional[UpdateInfo]:
+    """Neuestes veröffentlichtes Release mit Android-APK aus der GitHub-Antwort."""
+    try:
+        data = json.loads(releases_json)
+    except ValueError:
+        return None
+    best = None
+    for r in data if isinstance(data, list) else []:
+        if r.get("draft") or r.get("prerelease"):
+            continue
+        asset = next((a for a in r.get("assets", [])
+                      if str(a.get("name", "")).lower().endswith(APK_SUFFIX)), None)
+        if asset is None:
+            continue
+        info = UpdateInfo(r.get("tag_name", ""), r.get("name") or r.get("tag_name", ""),
+                          (r.get("published_at") or "")[:10], (r.get("body") or "").strip(),
+                          asset["name"], asset["browser_download_url"], int(asset.get("size", 0)))
+        if best is None or version_tuple(info.tag) > version_tuple(best.tag):
+            best = info
+    return best
+
+
+def update_available(current_tag: str, info: Optional[UpdateInfo]) -> bool:
+    """Ohne bekannte eigene Version (Entwicklungsbuild) wird kein Update behauptet."""
+    if info is None or not version_tuple(current_tag):
+        return False
+    return version_tuple(info.tag) > version_tuple(current_tag)
+
+
+def check_for_update(current_tag: str, fetch: Callable[[str], str]) -> Optional[UpdateInfo]:
+    """Liefert das neuere Release oder None. Blockiert – nur im Hintergrund-Thread aufrufen."""
+    info = newest_android_release(fetch(RELEASES_API))
+    return info if update_available(current_tag, info) else None

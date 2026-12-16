@@ -161,3 +161,22 @@ def test_backup_roundtrip(tmp_path):
     assert "servers.json" in done and core.read_json(dst / "settings.json", {})["volume"] == 70
     with pytest.raises(ValueError):
         core.restore_backup(dst, "kein json")
+
+
+def test_updater_picks_newest_android_release():
+    def rel(tag, asset=True, draft=False):
+        return {"tag_name": tag, "name": tag, "published_at": "2026-12-01T10:00:00Z", "body": "n",
+                "draft": draft, "prerelease": False,
+                "assets": [{"name": f"TeamTalk-VO-Client-{tag[1:]}-android.apk", "size": 5,
+                            "browser_download_url": f"https://x/{tag}.apk"}] if asset else
+                          [{"name": "x.dmg", "size": 1, "browser_download_url": "u"}]}
+    data = json.dumps([rel("v11.9.0", asset=False), rel("v11.4.0"), rel("v11.10.0"),
+                       rel("v12.0.0", draft=True)])
+    info = core.newest_android_release(data)
+    assert info.tag == "v11.10.0" and info.apk_url.endswith("v11.10.0.apk") and info.size == 5
+    assert core.update_available("v11.4.0", info) and not core.update_available("v11.10.0", info)
+    assert not core.update_available("", info) and not core.update_available("v1", None)
+    assert core.check_for_update("v11.4.0", lambda url: data).tag == "v11.10.0"
+    assert core.check_for_update("v11.10.0", lambda url: data) is None
+    assert core.newest_android_release("kaputt") is None
+    assert core.newest_android_release(json.dumps([rel("v1.0.0", asset=False)])) is None

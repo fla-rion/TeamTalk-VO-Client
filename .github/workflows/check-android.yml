@@ -1,0 +1,47 @@
+name: Android Check
+
+# Baut die Android-App bei Änderungen daran, ohne Release und ohne Signatur,
+# und führt die Tests der reinen Logik aus. Das APK liegt als Artefakt am Lauf.
+on:
+  pull_request:
+    paths:
+      - 'src/teamtalk_vo/**'
+      - 'pyproject.toml'
+      - 'tests/test_android_core.py'
+      - '.github/workflows/*android*.yml'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+      - name: Android Build-Tools und Plattform installieren
+        run: sdkmanager "build-tools;34.0.0" "platform-tools" "platforms;android-34" "ndk;27.2.12479018"
+      - name: Tests der Android-Logik
+        run: |
+          pip install pytest pyflakes
+          python -m pyflakes src/teamtalk_vo/*.py
+          python -m pytest tests/test_android_core.py -q
+      - name: Abhängigkeiten
+        run: pip install briefcase
+      - name: TeamTalk-Android-SDK holen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/fetch_teamtalk_android_sdk.sh
+      - name: APK bauen (unsigniert)
+        run: briefcase package android -p apk --no-input
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-unsigniert
+          path: dist/*.apk

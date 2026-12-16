@@ -106,14 +106,16 @@ class TeamTalkVOApp(MoreMixin, toga.App):
         self._ready = True
         self._apply_audio_settings()
         self._loop_ticks = 0
-        link = android.incoming_link()
-        if link:
-            self._import_text(link)
-        self._maybe_autoconnect()
 
     async def on_running(self) -> None:
         """Läuft, sobald die echte Ereignisschleife aktiv ist."""
         self._loop = asyncio.get_running_loop()
+        link = android.incoming_link()
+        if link:
+            self._import_text(link)
+        self._maybe_autoconnect()
+        if self.settings.get("auto_update", True):
+            self._up_check()
         await self._pump_loop()
 
     @staticmethod

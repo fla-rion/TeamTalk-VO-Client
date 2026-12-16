@@ -26,7 +26,7 @@ SECTIONS = [
     "Aussprache",
     "Verlauf und Statistik",
     "Verwaltung",
-    "Sicherung und Info",
+    "Update, Sicherung und Info",
 ]
 STEREO_MODES = {"Beide Ohren": "both", "Nur links": "left", "Nur rechts": "right"}
 NO_ITEM = "Keine Einträge"
@@ -149,7 +149,7 @@ class MoreMixin:
             "Aussprache": self._build_pronunciation,
             "Verlauf und Statistik": self._build_history,
             "Verwaltung": self._build_admin,
-            "Sicherung und Info": self._build_backup,
+            "Update, Sicherung und Info": self._build_backup,
         }
         self._more_builders = builders
         self.section_choice = choice("Bereich", SECTIONS, on_change=self._on_section)
@@ -1167,13 +1167,103 @@ class MoreMixin:
             self.client.list_bans()
 
     # ------------------------------------------------------------------
+    # Updater
+    # ------------------------------------------------------------------
+
+    def _up_say(self, text: str, announce: bool = True) -> None:
+        if hasattr(self, "up_status"):
+            self.up_status.text = text
+        if announce:
+            android.announce(text)
+
+    def _up_check(self, manual: bool = False) -> None:
+        """Im Hintergrund nach einem neueren Release mit Android-APK suchen."""
+        import threading
+        tag = current_build_tag()
+        if manual:
+            self._up_say("Suche nach Updates …")
+
+        def work():
+            try:
+                released = core.newest_android_release(android.http_get(core.RELEASES_API))
+                info = released if core.update_available(tag, released) else None
+            except Exception as exc:
+                if manual:
+                    self._loop.call_soon_threadsafe(self._up_say, f"Update-Suche fehlgeschlagen: {exc}")
+                return
+            self._loop.call_soon_threadsafe(self._up_result, info, released, manual)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _up_result(self, info, newest, manual: bool) -> None:
+        self._update = info
+        if info is None:
+            if manual:
+                if not current_build_tag() and newest:
+                    self._up_say(f"Entwicklungsbuild; neueste Version ist {newest.tag}")
+                else:
+                    self._up_say("Du hast bereits die neueste Version")
+            return
+        self.up_notes.value = f"{info.name}, {info.date}\n\n{info.notes}" if hasattr(self, "up_notes") else ""
+        self._say("system", f"Update verfügbar: {info.tag}. Unter Mehr, Update installieren.",
+                  background_title="TeamTalk VO Client")
+        self._up_say(f"Update verfügbar: {info.tag}, {format_size(info.size)}")
+
+    def _up_download(self, widget) -> None:
+        info = getattr(self, "_update", None)
+        if info is None:
+            self._up_say("Erst nach einem Update suchen")
+            return
+        if not android.can_install_packages():
+            self._up_say("Bitte erlaube dieser App, Apps zu installieren, und tippe danach erneut")
+            android.open_install_settings(self)
+            return
+        self._download_id = android.start_download(info.apk_url, info.apk_name,
+                                                   f"TeamTalk VO Client {info.tag}")
+        if self._download_id < 0:
+            self._up_say("Download konnte nicht gestartet werden")
+            return
+        self._up_say("Lade Update herunter …")
+        self._loop.create_task(self._up_poll())
+
+    async def _up_poll(self) -> None:
+        import asyncio
+        last = -1
+        while True:
+            await asyncio.sleep(1.0)
+            state, done, total = android.download_state(self._download_id)
+            if state == "running" and total > 0:
+                pct = int(100 * done / total)
+                if pct // 10 != last // 10:
+                    last = pct
+                    self._up_say(f"Update wird geladen: {pct} %", announce=pct % 25 < 10)
+            elif state == "done":
+                if android.install_downloaded(self, self._download_id):
+                    self._up_say("Download fertig. Die Installation startet.")
+                else:
+                    self._up_say("Download fertig. Zum Installieren die Benachrichtigung antippen.")
+                return
+            elif state in ("failed", "unknown"):
+                self._up_say("Download fehlgeschlagen")
+                return
+
+    # ------------------------------------------------------------------
     # Sicherung, Import, Info
     # ------------------------------------------------------------------
 
     def _build_backup(self) -> toga.Box:
         self.sw_backup_pw = toga.Switch("Passwörter in die Sicherung aufnehmen")
         self.info_box = display("Info", 180)
+        self.sw_autoupdate = toga.Switch(
+            "Beim Start nach Updates suchen", value=self._setting("auto_update", True),
+            on_change=lambda w: self._save_setting("auto_update", bool(w.value)))
+        self.up_notes = display("Neuigkeiten der neuen Version", 160)
+        self.up_status = status_label()
         return column(
+            heading("Update"),
+            row(self.sw_autoupdate),
+            row(button("Nach Update suchen", lambda w: self._up_check(manual=True)),
+                button("Herunterladen und installieren", self._up_download)),
+            self.up_status, self.up_notes,
             heading("Einstellungen sichern"),
             toga.Label("Server, Einstellungen, Lesezeichen, Notizen und gemerkte Nachrichten."),
             row(self.sw_backup_pw),
@@ -1213,11 +1303,20 @@ class MoreMixin:
 
     def _bk_info(self, widget) -> None:
         self.info_box.value = "\n".join([
-            f"TeamTalk VO Client für Android {self.version}",
+            f"TeamTalk VO Client für Android {self.version}, Build {current_build_tag() or 'Entwicklung'}",
             f"SDK-Version: {self.client.server_version or 'nicht verbunden'}",
             f"Datenordner: {self.paths.data}",
             "Basiert auf dem TeamTalk-5-SDK von BearWare.dk.",
         ])
+
+
+def current_build_tag() -> str:
+    """Release-Tag, den die CI beim Bauen einträgt (fehlt bei Entwicklungsbuilds)."""
+    try:
+        from ._build import RELEASE
+        return RELEASE
+    except ImportError:
+        return ""
 
 
 def core_root() -> str:

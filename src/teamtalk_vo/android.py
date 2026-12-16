@@ -255,3 +255,103 @@ def incoming_link() -> str:
         return str(data.toString()) if data is not None else ""
     except Exception:
         return ""
+
+
+# ----------------------------------------------------------------------
+# Netzwerk und Updates
+# ----------------------------------------------------------------------
+
+def http_get(url: str, timeout_ms: int = 15000) -> str:
+    """HTTPS-Abfrage über die Android-Netzwerkschicht (System-Zertifikate). Blockiert."""
+    URL = jclass("java.net.URL")
+    Scanner = jclass("java.util.Scanner")
+    conn = URL(url).openConnection()
+    conn.setConnectTimeout(timeout_ms)
+    conn.setReadTimeout(timeout_ms)
+    conn.setRequestProperty("User-Agent", "TeamTalk-VO-Client-Android")
+    conn.setRequestProperty("Accept", "application/vnd.github+json")
+    stream = conn.getInputStream()
+    try:
+        scanner = Scanner(stream, "UTF-8").useDelimiter("\\A")
+        return str(scanner.next()) if scanner.hasNext() else ""
+    finally:
+        stream.close()
+
+
+def start_download(url: str, filename: str, title: str) -> int:
+    """Download über den Android-DownloadManager (mit Benachrichtigung). Liefert die ID oder -1."""
+    try:
+        Context = jclass("android.content.Context")
+        Request = jclass("android.app.DownloadManager$Request")
+        Environment = jclass("android.os.Environment")
+        Uri = jclass("android.net.Uri")
+        manager = _activity().getSystemService(Context.DOWNLOAD_SERVICE)
+        req = Request(Uri.parse(url))
+        req.setTitle(title)
+        req.setMimeType("application/vnd.android.package-archive")
+        req.setNotificationVisibility(Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        req.setDestinationInExternalFilesDir(_activity(), Environment.DIRECTORY_DOWNLOADS, filename)
+        return int(manager.enqueue(req))
+    except Exception:
+        return -1
+
+
+def download_state(download_id: int) -> tuple:
+    """(Status, geladen, gesamt): Status 'running', 'done', 'failed' oder 'unknown'."""
+    try:
+        Context = jclass("android.content.Context")
+        DM = jclass("android.app.DownloadManager")
+        Query = jclass("android.app.DownloadManager$Query")
+        manager = _activity().getSystemService(Context.DOWNLOAD_SERVICE)
+        cursor = manager.query(Query().setFilterById(int(download_id)))
+        try:
+            if not cursor.moveToFirst():
+                return ("unknown", 0, 0)
+            status = cursor.getInt(cursor.getColumnIndex(DM.COLUMN_STATUS))
+            done = cursor.getLong(cursor.getColumnIndex(DM.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+            total = cursor.getLong(cursor.getColumnIndex(DM.COLUMN_TOTAL_SIZE_BYTES))
+        finally:
+            cursor.close()
+        if status == DM.STATUS_SUCCESSFUL:
+            return ("done", int(done), int(total))
+        if status == DM.STATUS_FAILED:
+            return ("failed", int(done), int(total))
+        return ("running", int(done), int(total))
+    except Exception:
+        return ("unknown", 0, 0)
+
+
+def install_downloaded(app, download_id: int) -> bool:
+    """Startet die Android-Paketinstallation für einen fertigen Download."""
+    try:
+        Context = jclass("android.content.Context")
+        manager = _activity().getSystemService(Context.DOWNLOAD_SERVICE)
+        uri = manager.getUriForDownloadedFile(int(download_id))
+        if uri is None:
+            return False
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(uri, "application/vnd.android.package-archive")
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK)
+        _activity().startActivity(intent)
+        return True
+    except Exception:
+        return False
+
+
+def can_install_packages() -> bool:
+    try:
+        return bool(_activity().getPackageManager().canRequestPackageInstalls())
+    except Exception:
+        return True
+
+
+def open_install_settings(app) -> None:
+    """Einstellungsseite „Apps installieren erlauben“ für diese App."""
+    try:
+        Settings = jclass("android.provider.Settings")
+        Uri = jclass("android.net.Uri")
+        intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + str(_activity().getPackageName())))
+        app._impl.start_activity(intent, on_complete=lambda c, d: None)
+    except Exception:
+        pass

@@ -62,6 +62,12 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"version={version}\n")
 
+      - name: Release-Tag in die App schreiben (für den In-App-Updater)
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "RELEASE = \"$TAG\"" > src/teamtalk_vo/_build.py
+          cat src/teamtalk_vo/_build.py
+
       - name: TeamTalk-Android-SDK holen
         # TeamTalk5.jar + libTeamTalk5-jni.so aus der offiziellen
         # BearWare/TeamTalk5-CI (Artefakt "teamtalksdk-android").

@@ -45,3 +45,4 @@ dependencies {
 "android.permission.VIBRATE" = "Benachrichtigungen"
 "android.permission.POST_NOTIFICATIONS" = "Hinweise auf Nachrichten"
 "android.permission.WAKE_LOCK" = "Verbindung im Hintergrund halten"
+"android.permission.REQUEST_INSTALL_PACKAGES" = "Updates installieren"
