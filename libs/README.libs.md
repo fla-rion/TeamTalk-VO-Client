@@ -3,6 +3,20 @@
 Dieses Verzeichnis enthält native Bibliotheken, die nicht ins Git-Repository
 eingecheckt werden (Lizenzgründe oder fehlende Android-Binaries).
 
+## TeamTalk-5-SDK für Android (aktueller Weg)
+
+```bash
+scripts/fetch_teamtalk_android_sdk.sh
+```
+
+Lädt das Build-Artefakt `teamtalksdk-android` der offiziellen CI von
+BearWare/TeamTalk5 (benötigt `gh` mit Anmeldung) und legt
+`libs/android/TeamTalk5.jar` sowie `libs/android/jniLibs/<abi>/libTeamTalk5-jni.so`
+ab. `pyproject.toml` bindet beides über `build_gradle_extra_content` ein.
+Danach: `briefcase build android` bzw. `briefcase package android -p apk`.
+
+Die folgenden Abschnitte zum AAR beschreiben den alten, nicht mehr genutzten Weg.
+
 ## TeamTalk5.aar (Android SDK)
 
 ### Woher bekomme ich das AAR?

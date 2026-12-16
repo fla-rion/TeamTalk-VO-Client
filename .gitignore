@@ -21,3 +21,8 @@ __pycache__/
 node_modules/
 *.dSYM/
 .release_token
+
+# TeamTalk-Android-SDK (scripts/fetch_teamtalk_android_sdk.sh)
+libs/android/
+.briefcase/
+logs/

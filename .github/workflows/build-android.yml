@@ -43,7 +43,7 @@ jobs:
 
       - name: Android Build-Tools und Plattform installieren
         run: |
-          sdkmanager "build-tools;34.0.0" "platform-tools" "platforms;android-34"
+          sdkmanager "build-tools;34.0.0" "platform-tools" "platforms;android-34" "ndk;27.2.12479018"
 
       - name: Abhängigkeiten installieren
         run: |
@@ -62,17 +62,12 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"version={version}\n")
 
-      - name: TeamTalk5.aar herunterladen
-        # Das AAR wird aus TEAMTALK_AAR_URL bezogen (Repository-Secret).
-        # Anleitung zum Beschaffen: libs/README.libs.md
-        run: |
-          mkdir -p libs
-          if [ -n "${{ secrets.TEAMTALK_AAR_URL }}" ]; then
-            curl -L "${{ secrets.TEAMTALK_AAR_URL }}" -o libs/TeamTalk5.aar
-            echo "TeamTalk5.aar heruntergeladen ($(du -h libs/TeamTalk5.aar | cut -f1))"
-          else
-            echo "WARNUNG: Kein TEAMTALK_AAR_URL-Secret – Build wird ohne AAR versucht."
-          fi
+      - name: TeamTalk-Android-SDK holen
+        # TeamTalk5.jar + libTeamTalk5-jni.so aus der offiziellen
+        # BearWare/TeamTalk5-CI (Artefakt "teamtalksdk-android").
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/fetch_teamtalk_android_sdk.sh
 
       - name: Keystore dekodieren
         id: keystore
@@ -88,19 +83,16 @@ jobs:
             echo "Kein Keystore-Secret – unsigniertes APK."
           fi
 
-      - name: Android App bauen
-        run: briefcase build android --no-input
+      - name: Android App bauen (Release-APK, unsigniert)
+        run: briefcase package android -p apk --no-input
 
       - name: APK umbenennen und in dist/ ablegen
         id: apk
         run: |
           mkdir -p dist
-          APK=$(find build -name "app-debug.apk" | head -1)
+          APK=$(find dist -maxdepth 1 -name "*.apk" | head -1)
           if [ -z "$APK" ]; then
-            APK=$(find build -name "*.apk" | head -1)
-          fi
-          if [ -z "$APK" ]; then
-            echo "FEHLER: Kein APK gefunden!" && find build -type f | head -20 && exit 1
+            echo "FEHLER: Kein APK gefunden!" && find dist build -name "*.apk" | head -20 && exit 1
           fi
           VERSION="${{ steps.version.outputs.version }}"
           APK_NAME="TeamTalk-VO-Client-${VERSION}-android.apk"
