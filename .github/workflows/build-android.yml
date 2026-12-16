@@ -117,12 +117,20 @@ jobs:
           BT="$ANDROID_HOME/build-tools/34.0.0"
           APK="dist/${{ steps.apk.outputs.apk_name }}"
           "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:STORE_PASSWORD \
-            --key-pass env:KEY_PASSWORD \
-            --out "$APK" "$RUNNER_TEMP/aligned.apk"
+          sign() {
+            "$BT/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:STORE_PASSWORD \
+              --key-pass "env:$1" \
+              --out "$APK" "$RUNNER_TEMP/aligned.apk"
+          }
+          # PKCS12-Keystores haben nur ein Passwort: passt KEY_PASSWORD nicht,
+          # ist das Schlüsselpasswort das Keystore-Passwort.
+          if ! sign KEY_PASSWORD; then
+            echo "::warning::KEY_PASSWORD passt nicht zum Schlüssel – versuche STORE_PASSWORD"
+            sign STORE_PASSWORD
+          fi
           "$BT/apksigner" verify --verbose "$APK"
           rm -f "$KEYSTORE_PATH" "$RUNNER_TEMP/aligned.apk"
 
@@ -146,7 +154,7 @@ jobs:
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           APK_PATH="dist/${{ steps.apk.outputs.apk_name }}"
           BASE="https://git.leons.cc/api/v1/repos/flarion/TeamTalk-VO-Client"
 
