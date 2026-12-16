@@ -108,6 +108,32 @@ jobs:
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "APK bereit: dist/$APK_NAME ($(du -h dist/$APK_NAME | cut -f1))"
 
+      - name: APK signieren
+        # Android installiert keine unsignierten APKs ("Paket ungültig").
+        # briefcase build liefert ein unsigniertes APK – hier wird es mit dem
+        # Release-Keystore aus den Secrets ausgerichtet und signiert.
+        env:
+          SIGNED: ${{ steps.keystore.outputs.signed }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ "$SIGNED" != "true" ]; then
+            echo "::error::Kein Keystore-Secret (KEYSTORE_BASE64) – unsigniertes APK lässt sich nicht installieren."
+            exit 1
+          fi
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          APK="dist/${{ steps.apk.outputs.apk_name }}"
+          "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose "$APK"
+          rm -f "$KEYSTORE_PATH" "$RUNNER_TEMP/aligned.apk"
+
       - name: GitHub Release erstellen und APK hochladen
         uses: softprops/action-gh-release@v2
         with:
