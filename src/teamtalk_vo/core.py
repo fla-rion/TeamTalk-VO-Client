@@ -1,0 +1,605 @@
+"""Reine Python-Logik der Android-App (ohne Java/Toga, daher auf jedem Rechner testbar).
+
+Portierung der Desktop-Module: Chat-Verlauf, gespeicherte Nachrichten, Kanalnotizen,
+Sitzungsverlauf, Aussprache-Wörterbuch, Benachrichtigungsregeln, Nutzerwatcher,
+Auto-Antwort, Stumm-Zeitplan, Redezeit-Statistik, Kanal-Lesezeichen, Makros,
+tt://-Links, .tt-Dateien, Beitrittscodes und Einstellungs-Sicherung.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+
+# ----------------------------------------------------------------------
+# JSON-Ablage
+# ----------------------------------------------------------------------
+
+
+def read_json(path: Path, default):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def write_json(path: Path, data) -> None:
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def safe_name(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_") or "x"
+
+
+# ----------------------------------------------------------------------
+# Chat-Verlauf (Kanal und privat), Suche, Export
+# ----------------------------------------------------------------------
+
+MAX_HISTORY = 500
+
+
+class ChatHistory:
+    def __init__(self, data_dir: Path) -> None:
+        self.dir = Path(data_dir) / "chat_history"
+
+    def _path(self, server: str, partner: str = "") -> Path:
+        if partner:
+            return self.dir / safe_name(server) / "private" / f"{safe_name(partner)}.json"
+        return self.dir / safe_name(server) / "channel.json"
+
+    def load(self, server: str, partner: str = "") -> List[dict]:
+        return read_json(self._path(server, partner), [])
+
+    def append(self, server: str, text: str, kind: str, partner: str = "") -> None:
+        entries = self.load(server, partner)
+        entries.append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "text": text, "kind": kind})
+        write_json(self._path(server, partner), entries[-MAX_HISTORY:])
+
+    def clear(self, server: str, partner: str = "") -> None:
+        try:
+            self._path(server, partner).unlink()
+        except OSError:
+            pass
+
+    def partners(self, server: str) -> List[str]:
+        d = self.dir / safe_name(server) / "private"
+        return sorted(p.stem for p in d.glob("*.json")) if d.exists() else []
+
+    def search(self, server: str, query: str, partner: str = "") -> List[dict]:
+        q = query.strip().lower()
+        if not q:
+            return []
+        return [e for e in self.load(server, partner) if q in e.get("text", "").lower()]
+
+    def export_text(self, server: str, partner: str = "") -> str:
+        return "\n".join(f"[{e.get('ts', '')}] {e.get('text', '')}"
+                         for e in self.load(server, partner))
+
+
+def filter_lines(lines: List[str], query: str) -> List[str]:
+    q = query.strip().lower()
+    return [l for l in lines if q in l.lower()] if q else list(lines)
+
+
+# ----------------------------------------------------------------------
+# Gespeicherte Nachrichten, Notizen, Sitzungsverlauf, Lesezeichen
+# ----------------------------------------------------------------------
+
+
+class SavedMessages:
+    MAX = 500
+
+    def __init__(self, path: Path, max_age_days: int = 30) -> None:
+        self.path = Path(path)
+        items = read_json(self.path, [])
+        cutoff = time.time() - max_age_days * 86400 if max_age_days > 0 else 0
+        self.items: List[dict] = [i for i in items if isinstance(i, dict)
+                                  and float(i.get("timestamp", 0)) >= cutoff]
+
+    def add(self, text: str, server: str = "") -> bool:
+        text = text.strip()
+        if not text or any(i["text"] == text and i.get("server") == server for i in self.items):
+            return False
+        self.items.append({"text": text, "timestamp": time.time(), "server": server})
+        self.items = self.items[-self.MAX:]
+        write_json(self.path, self.items)
+        return True
+
+    def remove(self, index: int) -> None:
+        if 0 <= index < len(self.items):
+            self.items.pop(index)
+            write_json(self.path, self.items)
+
+    def clear(self) -> None:
+        self.items = []
+        write_json(self.path, self.items)
+
+
+class ChannelNotes:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.notes: Dict[str, str] = {str(k): str(v) for k, v in read_json(self.path, {}).items()}
+
+    @staticmethod
+    def _key(server: str, channel_path: str) -> str:
+        return f"{server}|{channel_path}"
+
+    def get(self, server: str, channel_path: str) -> str:
+        return self.notes.get(self._key(server, channel_path), "")
+
+    def set(self, server: str, channel_path: str, text: str) -> None:
+        key = self._key(server, channel_path)
+        if text.strip():
+            self.notes[key] = text
+        else:
+            self.notes.pop(key, None)
+        write_json(self.path, self.notes)
+
+
+SESSION_LABELS = {
+    "connect": "Verbunden", "disconnect": "Getrennt", "channel_join": "Kanal betreten",
+    "channel_leave": "Kanal verlassen", "user_login": "Benutzer angemeldet",
+    "user_logout": "Benutzer abgemeldet", "kicked": "Hinausgeworfen", "banned": "Gebannt",
+    "file_added": "Datei hinzugefügt", "file_removed": "Datei entfernt",
+}
+
+
+class SessionHistory:
+    MAX = 2000
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def log(self, kind: str, desc: str, server: str = "", channel: str = "", user: str = "") -> None:
+        entries = read_json(self.path, [])
+        entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "type": kind, "desc": desc}
+        for k, v in (("server", server), ("channel", channel), ("user", user)):
+            if v:
+                entry[k] = v
+        entries.append(entry)
+        write_json(self.path, entries[-self.MAX:])
+
+    def load(self) -> List[dict]:
+        return read_json(self.path, [])
+
+    def lines(self) -> List[str]:
+        return [f"{e.get('ts', '')}, {SESSION_LABELS.get(e.get('type', ''), e.get('type', ''))}, "
+                f"{e.get('desc', '')}" for e in reversed(self.load())]
+
+    def export_text(self) -> str:
+        return "\n".join(reversed(self.lines()))
+
+
+class Bookmarks:
+    MAX = 9
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.items: List[dict] = read_json(self.path, [])
+
+    def add(self, name: str, server: str, channel_path: str) -> bool:
+        if len(self.items) >= self.MAX or not name.strip():
+            return False
+        self.items.append({"name": name.strip(), "server": server, "path": channel_path})
+        write_json(self.path, self.items)
+        return True
+
+    def remove(self, index: int) -> None:
+        if 0 <= index < len(self.items):
+            self.items.pop(index)
+            write_json(self.path, self.items)
+
+    def for_server(self, server: str) -> List[dict]:
+        return [b for b in self.items if not b.get("server") or b["server"] == server]
+
+
+# ----------------------------------------------------------------------
+# Aussprache-Wörterbuch (TTS)
+# ----------------------------------------------------------------------
+
+
+class Pronunciation:
+    """Regeln: {find, replace, whole_word, use_regex, case_sensitive, enabled}."""
+
+    def __init__(self, rules: Optional[List[dict]] = None) -> None:
+        self.update(rules or [])
+
+    def update(self, rules: List[dict]) -> None:
+        self.rules = [r for r in rules if isinstance(r, dict)]
+        self._compiled = []
+        for r in self.rules:
+            find = str(r.get("find", "")).strip()
+            if not find or not r.get("enabled", True):
+                continue
+            pattern = find if r.get("use_regex") else re.escape(find)
+            if not r.get("use_regex") and r.get("whole_word"):
+                pattern = r"\b" + pattern + r"\b"
+            try:
+                flags = 0 if r.get("case_sensitive") else re.IGNORECASE
+                self._compiled.append((re.compile(pattern, flags), str(r.get("replace", ""))))
+            except re.error:
+                pass
+
+    def apply(self, text: str) -> str:
+        for pattern, replacement in self._compiled:
+            try:
+                text = pattern.sub(replacement, text)
+            except (re.error, IndexError):
+                pass
+        return text
+
+
+# ----------------------------------------------------------------------
+# Benachrichtigungsregeln
+# ----------------------------------------------------------------------
+
+EVENTS = [
+    ("user_join", "Benutzer betritt Kanal"), ("user_leave", "Benutzer verlässt Kanal"),
+    ("user_login", "Benutzer meldet sich an"), ("user_logout", "Benutzer meldet sich ab"),
+    ("chat_message", "Kanalnachricht"), ("private_msg", "Privatnachricht"),
+    ("broadcast", "Rundruf"), ("channel_join", "Ich betrete einen Kanal"),
+    ("connected", "Verbunden"), ("disconnected", "Getrennt"), ("file", "Dateien"),
+]
+SCOPES = [("global", "Global"), ("server", "Server"), ("channel", "Kanal"), ("user", "Benutzer")]
+ACTIONS = [("both", "Ansage und Ton"), ("tts", "Nur Ansage"), ("sound", "Nur Ton"), ("none", "Stumm")]
+_PRIORITY = {s: i for i, (s, _) in enumerate(SCOPES)}
+
+
+def _label(table, key: str) -> str:
+    return dict(table).get(key, key)
+
+
+class NotificationRules:
+    """Spezifischste Regel gewinnt: Benutzer > Kanal > Server > Global."""
+
+    def __init__(self, rules: Optional[List[dict]] = None) -> None:
+        self.rules: List[dict] = list(rules or [])
+
+    def action(self, event: str, server: str = "", channel: str = "", user: str = "",
+               message: str = "") -> str:
+        best, result = -1, "both"
+        ctx = {"server": server, "channel": channel, "user": user}
+        for rule in self.rules:
+            if rule.get("event") and rule["event"] != event:
+                continue
+            keyword = str(rule.get("keyword", "")).strip().lower()
+            if keyword and keyword not in message.lower():
+                continue
+            scope = rule.get("scope", "global")
+            value = str(rule.get("value", "")).strip().lower()
+            if scope != "global" and (not value or value != ctx.get(scope, "").strip().lower()):
+                continue
+            # Bereich zählt am meisten, bei Gleichstand gewinnen Ereignis und Stichwort,
+            # danach die spätere Regel.
+            score = _PRIORITY.get(scope, 0) * 4 + (2 if rule.get("event") else 0) + (1 if keyword else 0)
+            if score >= best:
+                best, result = score, rule.get("action", "both")
+        return result
+
+    def allow_tts(self, event: str, **ctx) -> bool:
+        return self.action(event, **ctx) in ("both", "tts")
+
+    def allow_sound(self, event: str, **ctx) -> bool:
+        return self.action(event, **ctx) in ("both", "sound")
+
+
+def rule_label(rule: dict) -> str:
+    parts = [_label(EVENTS, rule.get("event", "")) if rule.get("event") else "Alle Ereignisse"]
+    if rule.get("keyword"):
+        parts.append(f"Stichwort {rule['keyword']}")
+    scope = _label(SCOPES, rule.get("scope", "global"))
+    parts.append(f"{scope} {rule['value']}" if rule.get("value") else scope)
+    parts.append("→ " + _label(ACTIONS, rule.get("action", "both")))
+    return ", ".join(parts)
+
+
+# ----------------------------------------------------------------------
+# Nutzerwatcher, Favoriten, Auto-Antwort, Stumm-Zeitplan
+# ----------------------------------------------------------------------
+
+
+def watched(names: List[str], nickname: str, username: str = "") -> bool:
+    wanted = {n.strip().lower() for n in names if n.strip()}
+    return bool(wanted & {nickname.strip().lower(), username.strip().lower()} - {""})
+
+
+class AutoReply:
+    COOLDOWN = 300
+
+    def __init__(self) -> None:
+        self._last: Dict[int, float] = {}
+
+    def should_reply(self, user_id: int, enabled: bool, away: bool, now: Optional[float] = None) -> bool:
+        if not (enabled and away):
+            return False
+        now = time.time() if now is None else now
+        if now - self._last.get(user_id, 0) < self.COOLDOWN:
+            return False
+        self._last[user_id] = now
+        return True
+
+    def reset(self) -> None:
+        self._last.clear()
+
+
+def in_window(now: str, start: str, end: str) -> bool:
+    """now/start/end als HH:MM; Fenster über Mitternacht erlaubt."""
+    if not (start and end):
+        return False
+    return start <= now < end if start <= end else (now >= start or now < end)
+
+
+def muted_by_schedule(schedule: List[dict], now: Optional[str] = None) -> Optional[dict]:
+    now = now or time.strftime("%H:%M")
+    return next((r for r in schedule if in_window(now, r.get("start", ""), r.get("end", ""))), None)
+
+
+def parse_time(text: str) -> Optional[str]:
+    m = re.fullmatch(r"\s*(\d{1,2})[:.](\d{2})\s*", text or "")
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+        return f"{int(m.group(1)):02d}:{m.group(2)}"
+    return None
+
+
+# ----------------------------------------------------------------------
+# Redezeit-Statistik
+# ----------------------------------------------------------------------
+
+
+def format_duration(seconds: float) -> str:
+    total = int(round(max(0.0, seconds)))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} Std. {minutes} Min."
+    if minutes:
+        return f"{minutes} Min. {secs} Sek."
+    return f"{secs} Sek."
+
+
+class TalkTime:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._totals: Dict[int, List[float]] = {}
+        self._running: Dict[int, float] = {}
+        self._names: Dict[int, str] = {}
+
+    def update(self, user_id: int, name: str, talking: bool, now: float) -> None:
+        self._names[user_id] = name
+        if talking:
+            self._running.setdefault(user_id, now)
+        else:
+            self.stop(user_id, now)
+
+    def stop(self, user_id: int, now: float) -> None:
+        start = self._running.pop(user_id, None)
+        if start is not None:
+            acc = self._totals.setdefault(user_id, [0.0, 0])
+            acc[0] += max(0.0, now - start)
+            acc[1] += 1
+
+    def lines(self, now: float) -> List[str]:
+        totals = {u: list(v) for u, v in self._totals.items()}
+        for uid, start in self._running.items():
+            acc = totals.setdefault(uid, [0.0, 0])
+            acc[0] += max(0.0, now - start)
+            acc[1] += 1
+        grand = sum(v[0] for v in totals.values())
+        rows = sorted(totals.items(), key=lambda kv: -kv[1][0])
+        out = []
+        for uid, (secs, turns) in rows:
+            share = secs / grand * 100 if grand > 0 else 0
+            n = "1 Wortmeldung" if turns == 1 else f"{int(turns)} Wortmeldungen"
+            out.append(f"{self._names.get(uid, uid)}, {format_duration(secs)}, {share:.0f} %, {n}")
+        return out
+
+
+# ----------------------------------------------------------------------
+# Makros (Textbausteine mit Platzhaltern)
+# ----------------------------------------------------------------------
+
+
+def expand_macro(text: str, **ctx) -> str:
+    """Platzhalter {user}, {channel}, {server}, {time}, {date}."""
+    values = {"time": time.strftime("%H:%M"), "date": time.strftime("%d.%m.%Y"),
+              "user": "", "channel": "", "server": ""}
+    values.update({k: str(v) for k, v in ctx.items()})
+    return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), text)
+
+
+# ----------------------------------------------------------------------
+# tt://-Links, .tt-Dateien, Beitrittscodes
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class ParsedServer:
+    name: str = ""
+    host: str = ""
+    tcp_port: int = 10333
+    udp_port: int = 10333
+    encrypted: bool = False
+    username: str = ""
+    password: str = ""
+    nickname: str = ""
+    channel: str = ""
+    channel_password: str = ""
+    join_code: str = ""
+
+
+def _int(value, default: int) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _flag(value) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "ja")
+
+
+def parse_tt_url(url: str) -> Optional[ParsedServer]:
+    """tt://host?tcpport=…&udpport=…&encrypted=1&username=…&password=…&channel=…&chanpasswd=…"""
+    text = (url or "").strip()
+    if not text.lower().startswith("tt://"):
+        return None
+    parsed = urlparse(text)
+    host = parsed.hostname or parsed.netloc.split("?")[0]
+    if not host:
+        return None
+    q = {k.lower(): unquote(v[0]) for k, v in parse_qs(parsed.query).items()}
+    tcp = _int(q.get("tcpport"), 10333)
+    return ParsedServer(
+        name=host, host=host, tcp_port=tcp, udp_port=_int(q.get("udpport"), tcp),
+        encrypted=_flag(q.get("encrypted", "")), username=q.get("username", ""),
+        password=q.get("password", ""), nickname=q.get("nickname", ""),
+        channel=q.get("channel", ""), channel_password=q.get("chanpasswd", ""))
+
+
+def build_tt_url(s: ParsedServer) -> str:
+    query = {"tcpport": s.tcp_port, "udpport": s.udp_port}
+    if s.encrypted:
+        query["encrypted"] = 1
+    for key, value in (("username", s.username), ("password", s.password),
+                       ("channel", s.channel), ("chanpasswd", s.channel_password)):
+        if value:
+            query[key] = value
+    return f"tt://{s.host}?{urlencode(query)}"
+
+
+def parse_tt_xml(text: str, fallback_name: str = "TeamTalk") -> Optional[ParsedServer]:
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    host_node = root.find("host")
+    if host_node is None:
+        return None
+
+    def val(parent, tag, default=""):
+        node = parent.find(tag)
+        return (node.text or default).strip() if node is not None and node.text else default
+
+    host = val(host_node, "address")
+    if not host:
+        return None
+    tcp = _int(val(host_node, "tcpport"), 10333)
+    server = ParsedServer(
+        name=val(host_node, "name") or fallback_name, host=host, tcp_port=tcp,
+        udp_port=_int(val(host_node, "udpport"), tcp), encrypted=_flag(val(host_node, "encrypted")))
+    auth = host_node.find("auth")
+    if auth is not None:
+        server.username = val(auth, "username")
+        server.password = val(auth, "password")
+        server.nickname = val(auth, "nickname")
+    join = host_node.find("join")
+    if join is not None:
+        server.channel = val(join, "channel")
+        server.channel_password = val(join, "password")
+    server.join_code = val(host_node, "joincode")
+    return server
+
+
+def parse_server_text(text: str) -> Optional[ParsedServer]:
+    """tt://-Link oder Inhalt einer .tt-Datei."""
+    text = (text or "").strip()
+    if text.lower().startswith("tt://"):
+        return parse_tt_url(text)
+    if text.startswith("<"):
+        return parse_tt_xml(text)
+    return None
+
+
+JOINCODE_URL = "https://www.bearware.dk/teamtalk/tt5servers.php"
+_JOINCODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+
+
+class JoinCodeError(Exception):
+    pass
+
+
+def looks_like_join_code(text: str) -> bool:
+    text = (text or "").strip()
+    return bool(text) and not text.lower().startswith("tt://") and bool(_JOINCODE_RE.match(text))
+
+
+def resolve_join_code(code: str, fetch: Optional[Callable[[str], bytes]] = None) -> Optional[ParsedServer]:
+    """Blockiert (Netzwerk) – nur aus einem Hintergrund-Thread aufrufen."""
+    code = (code or "").strip()
+    if not code:
+        return None
+    url = JOINCODE_URL + "?" + urlencode({"client": "TeamTalkVOClient", "version": "",
+                                          "os": "Android", "action": "joincode", "joincode": code})
+
+    def default_fetch(u: str) -> bytes:
+        req = urllib.request.Request(u, headers={"User-Agent": "TeamTalk VO Client"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.read()
+
+    try:
+        data = (fetch or default_fetch)(url)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise JoinCodeError(str(exc)) from exc
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    if "<teamtalk" not in text.lower():
+        raise JoinCodeError("Unerwartete Antwort")
+    parsed = parse_tt_xml(text, fallback_name=code)
+    if parsed and not parsed.join_code:
+        parsed.join_code = code
+    return parsed
+
+
+# ----------------------------------------------------------------------
+# Einstellungs-Sicherung
+# ----------------------------------------------------------------------
+
+BACKUP_VERSION = 1
+BACKUP_FILES = ("servers.json", "settings.json", "bookmarks.json", "channel_notes.json",
+                "saved_messages.json")
+
+
+def make_backup(data_dir: Path, include_passwords: bool = False) -> str:
+    data_dir = Path(data_dir)
+    files = {}
+    for name in BACKUP_FILES:
+        content = read_json(data_dir / name, [] if name in ("servers.json", "bookmarks.json",
+                                                            "saved_messages.json") else {})
+        if name == "servers.json" and not include_passwords:
+            content = [{**s, "password": ""} for s in content if isinstance(s, dict)]
+        files[name] = content
+    return json.dumps({"version": BACKUP_VERSION, "files": files}, ensure_ascii=False, indent=1)
+
+
+def restore_backup(data_dir: Path, text: str) -> List[str]:
+    """Stellt eine Sicherung wieder her; liefert die wiederhergestellten Dateien."""
+    try:
+        payload = json.loads(text)
+        files = payload["files"]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("Keine gültige Sicherung")
+    restored = []
+    for name in BACKUP_FILES:
+        if name in files:
+            write_json(Path(data_dir) / name, files[name])
+            restored.append(name)
+    return restored

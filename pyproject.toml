@@ -1,7 +1,7 @@
 [tool.briefcase]
 project_name = "TeamTalk VO Client"
 bundle = "cc.leons.teamtalk-vo"
-version = "1.6.0"
+version = "1.7.0"
 url = "https://git.leons.cc/flarion/TeamTalk-VO-Client"
 license = "MIT"
 author = "Florian Lichteblau"
@@ -43,3 +43,5 @@ dependencies {
 "android.permission.RECORD_AUDIO" = "Spracheingabe"
 "android.permission.MODIFY_AUDIO_SETTINGS" = "Audiogeräte"
 "android.permission.VIBRATE" = "Benachrichtigungen"
+"android.permission.POST_NOTIFICATIONS" = "Hinweise auf Nachrichten"
+"android.permission.WAKE_LOCK" = "Verbindung im Hintergrund halten"

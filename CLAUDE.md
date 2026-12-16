@@ -65,6 +65,15 @@ sounds/                   # Ereignis-Sounds (.wav)
   build-windows.yml       # Windows-Build + Gitea-Sync bei Tag-Push
 ```
 
+## Android-App (`src/teamtalk_vo/`, Toga/Briefcase, Version in `pyproject.toml`)
+
+- `tt.py` Java-SDK-Schicht (dk.bearware), `app.py` Hauptklasse + 5 Reiter,
+  `more.py` Reiter „Mehr“ (Mixin, alle Zusatzbereiche), `core.py` reine Logik
+  (ohne Java/Toga, getestet in `tests/test_android_core.py`), `android.py` Systemhelfer.
+- Mehr als 5 Reiter erlaubt die Android-Navigationsleiste nicht – neue Bereiche
+  in `more.py` als Abschnitt von „Mehr“ ergänzen.
+- Das SDK holt `scripts/fetch_teamtalk_android_sdk.sh` nach `libs/android/` (nicht einchecken).
+
 ## VoiceOver / Barrierefreiheit (macOS)
 
 Alle Patches in `src/ui/a11y.py`, werden einmalig in `App.OnInit()` aufgerufen:

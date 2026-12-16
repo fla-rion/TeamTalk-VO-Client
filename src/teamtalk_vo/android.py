@@ -148,3 +148,110 @@ def copy_uri_to_file(uri, path: str) -> None:
 
 def copy_file_to_uri(path: str, uri) -> None:
     _copy(FileInputStream(path), _activity().getContentResolver().openOutputStream(uri))
+
+
+# ----------------------------------------------------------------------
+# Benachrichtigungen, Vibration, Hintergrundbetrieb
+# ----------------------------------------------------------------------
+
+CHANNEL_ID = "teamtalk_events"
+POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
+_notification_id = 100
+_wake_locks: list = []
+
+
+def vibrate(milliseconds: int = 120) -> None:
+    try:
+        Context = jclass("android.content.Context")
+        VibrationEffect = jclass("android.os.VibrationEffect")
+        vibrator = _activity().getSystemService(Context.VIBRATOR_SERVICE)
+        vibrator.vibrate(VibrationEffect.createOneShot(int(milliseconds),
+                                                       VibrationEffect.DEFAULT_AMPLITUDE))
+    except Exception:
+        pass
+
+
+def request_notification_permission(app) -> None:
+    """Ab Android 13 muss die Anzeige von Benachrichtigungen erlaubt werden."""
+    try:
+        if _activity().checkSelfPermission(POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED:
+            app._impl.request_permissions([POST_NOTIFICATIONS], on_complete=lambda p, r: None)
+    except Exception:
+        pass
+
+
+def notify(title: str, text: str) -> None:
+    """Systembenachrichtigung (z. B. neue Privatnachricht bei ausgeblendeter App)."""
+    global _notification_id
+    try:
+        Context = jclass("android.content.Context")
+        NotificationManager = jclass("android.app.NotificationManager")
+        NotificationChannel = jclass("android.app.NotificationChannel")
+        Builder = jclass("android.app.Notification$Builder")
+        activity = _activity()
+        manager = activity.getSystemService(Context.NOTIFICATION_SERVICE)
+        manager.createNotificationChannel(NotificationChannel(
+            CHANNEL_ID, "TeamTalk-Ereignisse", NotificationManager.IMPORTANCE_DEFAULT))
+        builder = Builder(activity, CHANNEL_ID)
+        builder.setContentTitle(title).setContentText(text).setAutoCancel(True)
+        builder.setSmallIcon(activity.getApplicationInfo().icon)
+        _notification_id += 1
+        manager.notify(_notification_id, builder.build())
+    except Exception:
+        pass
+
+
+def keep_alive(enable: bool) -> None:
+    """CPU und WLAN wachhalten, solange die Verbindung bestehen soll."""
+    try:
+        Context = jclass("android.content.Context")
+        PowerManager = jclass("android.os.PowerManager")
+        WifiManager = jclass("android.net.wifi.WifiManager")
+        if enable and not _wake_locks:
+            activity = _activity()
+            power = activity.getSystemService(Context.POWER_SERVICE)
+            cpu = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TeamTalkVO:cpu")
+            cpu.acquire()
+            wifi = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+            lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TeamTalkVO:wifi")
+            lock.acquire()
+            _wake_locks.extend([cpu, lock])
+        elif not enable:
+            while _wake_locks:
+                lock = _wake_locks.pop()
+                if lock.isHeld():
+                    lock.release()
+    except Exception:
+        pass
+
+
+def share_text(app, title: str, text: str) -> None:
+    """Android-Teilen-Dialog für einen Text."""
+    try:
+        intent = Intent(Intent.ACTION_SEND)
+        intent.setType("text/plain")
+        intent.putExtra(Intent.EXTRA_SUBJECT, title)
+        intent.putExtra(Intent.EXTRA_TEXT, text)
+        app._impl.start_activity(Intent.createChooser(intent, title), on_complete=lambda c, d: None)
+    except Exception:
+        pass
+
+
+def clipboard_text() -> str:
+    try:
+        Context = jclass("android.content.Context")
+        clip = _activity().getSystemService(Context.CLIPBOARD_SERVICE).getPrimaryClip()
+        if clip is not None and clip.getItemCount() > 0:
+            return str(clip.getItemAt(0).coerceToText(_activity()))
+    except Exception:
+        pass
+    return ""
+
+
+def incoming_link() -> str:
+    """tt://-Link oder .tt-Datei, mit der die App geöffnet wurde ('' falls keiner)."""
+    try:
+        data = _activity().getIntent().getData()
+        return str(data.toString()) if data is not None else ""
+    except Exception:
+        return ""

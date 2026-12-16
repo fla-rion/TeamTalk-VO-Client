@@ -30,6 +30,14 @@ StreamType = jclass("dk.bearware.StreamType")
 ChannelType = jclass("dk.bearware.ChannelType")
 BanType = jclass("dk.bearware.BanType")
 FileTransferStatus = jclass("dk.bearware.FileTransferStatus")
+Subscription = jclass("dk.bearware.Subscription")
+SoundDeviceEffects = jclass("dk.bearware.SoundDeviceEffects")
+BannedUser = jclass("dk.bearware.BannedUser")
+ServerStatistics = jclass("dk.bearware.ServerStatistics")
+ClientStatistics = jclass("dk.bearware.ClientStatistics")
+AudioFileFormat = jclass("dk.bearware.AudioFileFormat")
+VideoCodec = jclass("dk.bearware.VideoCodec")
+MediaFileStatus = jclass("dk.bearware.MediaFileStatus")
 
 SOUND_DEVICE = SoundDeviceConstants.TT_SOUNDDEVICE_ID_OPENSLES_DEFAULT
 # Lange Textnachrichten teilt das SDK in Stücke dieser Länge.
@@ -48,6 +56,19 @@ class ChannelInfo:
     topic: str
     password: bool
     max_users: int
+    channel_type: int = 0
+
+    @property
+    def permanent(self) -> bool:
+        return bool(self.channel_type & ChannelType.CHANNEL_PERMANENT)
+
+    @property
+    def hidden(self) -> bool:
+        return bool(self.channel_type & ChannelType.CHANNEL_HIDDEN)
+
+    @property
+    def classroom(self) -> bool:
+        return bool(self.channel_type & ChannelType.CHANNEL_CLASSROOM)
 
 
 @dataclass
@@ -62,6 +83,7 @@ class UserInfo:
     client_name: str
     ip_address: str
     user_type: int
+    subscriptions: int = 0
 
     @property
     def display_name(self) -> str:
@@ -78,6 +100,33 @@ class UserInfo:
     @property
     def is_admin(self) -> bool:
         return self.user_type == UserType.USERTYPE_ADMIN
+
+
+@dataclass
+class AccountInfo:
+    username: str
+    password: str
+    user_type: int
+    rights: int
+    note: str
+    init_channel: str
+    last_login: str
+
+    @property
+    def is_admin(self) -> bool:
+        return self.user_type == UserType.USERTYPE_ADMIN
+
+
+@dataclass
+class BanInfo:
+    ip: str
+    username: str
+    nickname: str
+    channel_path: str
+    owner: str
+    time: str
+    types: int
+    raw: object = None
 
 
 @dataclass
@@ -99,6 +148,18 @@ class TransferInfo:
     transferred: int
     inbound: bool
     status: int
+
+
+ClientFlagClass = jclass("dk.bearware.ClientFlag")
+
+
+def DEFAULT_ACCOUNT_RIGHTS(R) -> int:
+    """Übliche Rechte eines normalen Kontos (wie im offiziellen Client)."""
+    return int(R.USERRIGHT_MULTI_LOGIN | R.USERRIGHT_VIEW_ALL_USERS
+               | R.USERRIGHT_CREATE_TEMPORARY_CHANNEL | R.USERRIGHT_UPLOAD_FILES
+               | R.USERRIGHT_DOWNLOAD_FILES | R.USERRIGHT_TRANSMIT_VOICE
+               | R.USERRIGHT_TEXTMESSAGE_USER | R.USERRIGHT_TEXTMESSAGE_CHANNEL
+               | R.USERRIGHT_TRANSMIT_MEDIAFILE)
 
 
 def _str(value) -> str:
@@ -139,6 +200,10 @@ class TeamTalkClient:
         self._text_parts: Dict[tuple, str] = {}
         self.sound_input_ok = False
         self.sound_output_ok = False
+        self.accounts: List[AccountInfo] = []
+        self.bans: List[BanInfo] = []
+        self.recording = False
+        self.streaming = False
 
     # ------------------------------------------------------------------
     # Verbindung
@@ -180,6 +245,10 @@ class TeamTalkClient:
         self.files.clear()
         self.transfers.clear()
         self._text_parts.clear()
+        self.accounts = []
+        self.bans = []
+        self.recording = False
+        self.streaming = False
 
     @property
     def is_admin(self) -> bool:
@@ -262,6 +331,17 @@ class TeamTalkClient:
 
     def channel_path(self, channel_id: int) -> str:
         return _str(self._tt.getChannelPath(int(channel_id))) or "/"
+
+    def channel_id_for_path(self, path: str) -> int:
+        """Kanal-ID zu einem Pfad wie /Musik/Rock; 0 wenn es ihn nicht gibt."""
+        path = (path or "").strip()
+        if not path or path == "/":
+            return self.root_channel_id
+        if not path.startswith("/"):
+            path = "/" + path
+        if not path.endswith("/"):
+            path += "/"
+        return max(0, int(self._tt.getChannelIDFromPath(path)))
 
     def join_channel(self, channel_id: int, password: str = "") -> None:
         self._join_cmd = int(self._tt.doJoinChannelByID(int(channel_id), password or ""))
@@ -369,6 +449,185 @@ class TeamTalkClient:
         return self._send_text(TextMsgType.MSGTYPE_BROADCAST, text)
 
     # ------------------------------------------------------------------
+    # Kanäle: Eigenschaften, Operator
+    # ------------------------------------------------------------------
+
+    def update_channel(self, channel_id: int, name: Optional[str] = None,
+                       topic: Optional[str] = None, password: Optional[str] = None,
+                       max_users: Optional[int] = None, hidden: Optional[bool] = None,
+                       classroom: Optional[bool] = None, permanent: Optional[bool] = None) -> bool:
+        ch = Channel()
+        if not self._tt.getChannel(int(channel_id), ch):
+            return False
+        if name is not None:
+            ch.szName = name
+        if topic is not None:
+            ch.szTopic = topic
+        if password is not None:
+            ch.szPassword = password
+            ch.bPassword = bool(password)
+        if max_users is not None:
+            ch.nMaxUsers = int(max_users)
+        flags = int(ch.uChannelType)
+        for on, bit in ((hidden, ChannelType.CHANNEL_HIDDEN), (classroom, ChannelType.CHANNEL_CLASSROOM),
+                        (permanent, ChannelType.CHANNEL_PERMANENT)):
+            if on is True:
+                flags |= bit
+            elif on is False:
+                flags &= ~bit
+        ch.uChannelType = flags
+        return self._command(self._tt.doUpdateChannel(ch), "Kanal ändern")
+
+    def channel_details(self, channel_id: int):
+        ch = Channel()
+        return ch if self._tt.getChannel(int(channel_id), ch) else None
+
+    def is_channel_operator(self, user_id: int, channel_id: int) -> bool:
+        return bool(self._tt.isChannelOperator(int(user_id), int(channel_id)))
+
+    def set_channel_operator(self, user_id: int, channel_id: int, op: bool,
+                             op_password: str = "") -> bool:
+        cmd = self._tt.doChannelOpEx(int(user_id), int(channel_id), op_password, bool(op))
+        return self._command(cmd, "Kanaloperator " + ("setzen" if op else "entziehen"))
+
+    # ------------------------------------------------------------------
+    # Server-Verwaltung
+    # ------------------------------------------------------------------
+
+    def update_server(self, name: str, motd: str, max_users: int) -> bool:
+        props = ServerProperties()
+        if not self._tt.getServerProperties(props):
+            return False
+        props.szServerName = name
+        props.szMOTDRaw = motd
+        props.nMaxUsers = int(max_users)
+        return self._command(self._tt.doUpdateServer(props), "Server ändern")
+
+    def server_max_users(self) -> int:
+        props = ServerProperties()
+        return int(props.nMaxUsers) if self._tt.getServerProperties(props) else 0
+
+    def query_server_stats(self) -> bool:
+        return self._command(self._tt.doQueryServerStats(), "Serverstatistik")
+
+    def save_server_config(self) -> bool:
+        return self._command(self._tt.doSaveConfig(), "Serverkonfiguration speichern")
+
+    def list_accounts(self) -> bool:
+        self.accounts = []
+        return self._command(self._tt.doListUserAccounts(0, 1000), "Benutzerkonten laden")
+
+    def create_account(self, username: str, password: str, admin: bool = False,
+                       note: str = "", init_channel: str = "", rights: Optional[int] = None) -> bool:
+        acc = UserAccount()
+        acc.szUsername = username
+        acc.szPassword = password
+        acc.szNote = note
+        acc.szInitChannel = init_channel
+        acc.uUserType = UserType.USERTYPE_ADMIN if admin else UserType.USERTYPE_DEFAULT
+        if rights is None:
+            rights = DEFAULT_ACCOUNT_RIGHTS(UserRight)
+        acc.uUserRights = int(rights)
+        return self._command(self._tt.doNewUserAccount(acc), f"Konto {username} anlegen")
+
+    def delete_account(self, username: str) -> bool:
+        return self._command(self._tt.doDeleteUserAccount(username), f"Konto {username} löschen")
+
+    def list_bans(self) -> bool:
+        self.bans = []
+        return self._command(self._tt.doListBans(0, 1000), "Sperrliste laden")
+
+    def unban(self, ban: BanInfo) -> bool:
+        return self._command(self._tt.doUnBanUserEx(ban.raw), "Sperre aufheben")
+
+    def ban_ip(self, ip: str) -> bool:
+        return self._command(self._tt.doBanIPAddress(ip, 0), f"{ip} sperren")
+
+    # ------------------------------------------------------------------
+    # Audioverarbeitung, räumliches Hören, Abonnements
+    # ------------------------------------------------------------------
+
+    def set_effects(self, agc: bool, denoise: bool, echo_cancel: bool) -> bool:
+        """Automatische Verstärkung, Rauschunterdrückung, Echounterdrückung (Android)."""
+        eff = SoundDeviceEffects()
+        eff.bEnableAGC = bool(agc)
+        eff.bEnableDenoise = bool(denoise)
+        eff.bEnableEchoCancellation = bool(echo_cancel)
+        try:
+            return bool(self._tt.setSoundDeviceEffects(eff))
+        except Exception:
+            return False
+
+    def set_user_stereo(self, user_id: int, mode: str) -> None:
+        """mode: 'both', 'left' oder 'right'."""
+        left, right = mode in ("both", "left"), mode in ("both", "right")
+        self._tt.setUserStereo(int(user_id), StreamType.STREAMTYPE_VOICE, left, right)
+        self._tt.setUserStereo(int(user_id), StreamType.STREAMTYPE_MEDIAFILE_AUDIO, left, right)
+
+    def enable_3d(self, enable: bool) -> bool:
+        return bool(self._tt.enable3DSoundPositioning(bool(enable)))
+
+    def set_user_position(self, user_id: int, x: float, y: float, z: float) -> None:
+        self._tt.setUserPosition(int(user_id), StreamType.STREAMTYPE_VOICE, float(x), float(y), float(z))
+
+    def set_subscription(self, user_id: int, mask: int, on: bool) -> bool:
+        cmd = self._tt.doSubscribe(int(user_id), int(mask)) if on else \
+            self._tt.doUnsubscribe(int(user_id), int(mask))
+        return self._command(cmd, "Abonnement ändern")
+
+    def user_subscriptions(self, user_id: int) -> int:
+        user = self.users.get(int(user_id))
+        return user.subscriptions if user else 0
+
+    def tx_flags(self) -> int:
+        return int(self._tt.getFlags())
+
+    @property
+    def transmitting(self) -> bool:
+        return bool(self.tx_flags() & ClientFlagClass.CLIENT_TX_VOICE)
+
+    def input_level(self) -> int:
+        return int(self._tt.getSoundInputLevel())
+
+    def client_stats(self) -> dict:
+        st = ClientStatistics()
+        if not self._tt.getClientStatistics(st):
+            return {}
+        return {"udp_ping": int(st.nUdpPingTimeMs), "tcp_ping": int(st.nTcpPingTimeMs),
+                "voice_rx": int(st.nVoiceBytesRecv), "voice_tx": int(st.nVoiceBytesSent),
+                "udp_rx": int(st.nUdpBytesRecv), "udp_tx": int(st.nUdpBytesSent)}
+
+    def ping(self) -> None:
+        self._tt.doPing()
+
+    # ------------------------------------------------------------------
+    # Aufnahme und Medien-Streaming
+    # ------------------------------------------------------------------
+
+    def start_recording(self, path: str) -> bool:
+        ch = self.channel_details(self.my_channel_id)
+        if ch is None:
+            return False
+        ok = bool(self._tt.startRecordingMuxedAudioFile(ch.audiocodec, path,
+                                                        AudioFileFormat.AFF_WAVE_FORMAT))
+        self.recording = ok
+        return ok
+
+    def stop_recording(self) -> None:
+        self._tt.stopRecordingMuxedAudioFile()
+        self.recording = False
+
+    def stream_file(self, path: str) -> bool:
+        codec = VideoCodec()
+        ok = bool(self._tt.startStreamingMediaFileToChannel(path, codec))
+        self.streaming = ok
+        return ok
+
+    def stop_stream(self) -> None:
+        self._tt.stopStreamingMediaFileToChannel()
+        self.streaming = False
+
+    # ------------------------------------------------------------------
     # Dateien
     # ------------------------------------------------------------------
 
@@ -474,7 +733,7 @@ class TeamTalkClient:
             c = m.channel
             self.channels[c.nChannelID] = ChannelInfo(
                 c.nChannelID, c.nParentID, _str(c.szName), _str(c.szTopic),
-                bool(c.bPassword), int(c.nMaxUsers))
+                bool(c.bPassword), int(c.nMaxUsers), int(c.uChannelType))
             self._on_event("channels_changed")
         elif ev == CE.CLIENTEVENT_CMD_CHANNEL_REMOVE:
             self.channels.pop(m.channel.nChannelID, None)
@@ -502,6 +761,35 @@ class TeamTalkClient:
             self._on_event("files_changed")
         elif ev == CE.CLIENTEVENT_FILETRANSFER:
             self._handle_transfer(m.filetransfer)
+        elif ev == CE.CLIENTEVENT_CMD_USERACCOUNT:
+            a = m.useraccount
+            self.accounts.append(AccountInfo(
+                _str(a.szUsername), _str(a.szPassword), int(a.uUserType), int(a.uUserRights),
+                _str(a.szNote), _str(a.szInitChannel), _str(a.szLastLoginTime)))
+            self._on_event("accounts_changed")
+        elif ev in (CE.CLIENTEVENT_CMD_USERACCOUNT_NEW, CE.CLIENTEVENT_CMD_USERACCOUNT_REMOVE):
+            self._on_event("accounts_stale")
+        elif ev == CE.CLIENTEVENT_CMD_BANNEDUSER:
+            b = m.banneduser
+            self.bans.append(BanInfo(_str(b.szIPAddress), _str(b.szUsername), _str(b.szNickname),
+                                     _str(b.szChannelPath), _str(b.szOwner), _str(b.szBanTime),
+                                     int(b.uBanTypes), b))
+            self._on_event("bans_changed")
+        elif ev == CE.CLIENTEVENT_CMD_SERVERSTATISTICS:
+            st = m.serverstatistics
+            self._on_event("server_stats", uptime=int(st.nUptimeMSec) // 1000,
+                           total_rx=int(st.nTotalBytesRX), total_tx=int(st.nTotalBytesTX),
+                           voice_rx=int(st.nVoiceBytesRX), voice_tx=int(st.nVoiceBytesTX),
+                           files_rx=int(st.nMediaFileBytesRX), files_tx=int(st.nMediaFileBytesTX))
+        elif ev == CE.CLIENTEVENT_STREAM_MEDIAFILE:
+            status = int(m.mediafileinfo.nStatus)
+            name = _str(m.mediafileinfo.szFileName)
+            if status in (MediaFileStatus.MFS_FINISHED, MediaFileStatus.MFS_ABORTED,
+                          MediaFileStatus.MFS_ERROR, MediaFileStatus.MFS_CLOSED):
+                self.streaming = False
+            self._on_event("stream_status", status=status, name=name,
+                           duration=int(m.mediafileinfo.uDurationMSec),
+                           elapsed=int(m.mediafileinfo.uElapsedMSec))
 
     def _read_server_properties(self) -> None:
         props = ServerProperties()
@@ -516,7 +804,7 @@ class TeamTalkClient:
         info = UserInfo(u.nUserID, _str(u.szNickname), _str(u.szUsername),
                         int(u.nChannelID), int(u.uUserState), int(u.nStatusMode),
                         _str(u.szStatusMsg), _str(u.szClientName), _str(u.szIPAddress),
-                        int(u.uUserType))
+                        int(u.uUserType), int(u.uLocalSubscriptions))
         if ev == CE.CLIENTEVENT_CMD_USER_LEFT:
             # Beim Verlassen meldet das SDK den verlassenen Kanal in nSource.
             left_channel = old.channel_id if old else int(self._msg.nSource)

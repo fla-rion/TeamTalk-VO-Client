@@ -1,6 +1,42 @@
 Changelog
 =========
 
+Unveröffentlicht (Android 1.7.0)
+Android-App: Funktionsumfang des Desktop-Clients übernommen
+
+- **Neuer Reiter „Mehr“** (die Navigationsleiste erlaubt nur fünf Reiter).
+  Darin: Benutzer, Kanal-Werkzeuge, Chat-Werkzeuge, Medien und Aufnahme,
+  Audio erweitert, Benachrichtigungen, Aussprache, Verlauf und Statistik,
+  Verwaltung, Sicherung und Info.
+- **Verbindung:** tt://-Links, .tt-Dateien und BearWare-Beitrittscodes
+  importieren (auch aus der Zwischenablage), Link teilen, Startkanal mit
+  Passwort pro Server, Favoriten oben in der Liste, automatisch mit dem
+  letzten Server verbinden, Verbindung im Hintergrund wachhalten.
+- **Kanäle:** Eigenschaften anzeigen und ändern (Name, Thema, Passwort,
+  Höchstzahl, versteckt, Klassenzimmer, dauerhaft), Kanaloperatoren, Notizen
+  (werden beim Betreten angesagt), bis zu 9 Lesezeichen.
+- **Chat:** Verlauf wird gespeichert (Kanal und privat), Suche, Export und
+  Teilen, gemerkte Nachrichten, Makros mit Platzhaltern, Auto-Antwort bei
+  Abwesenheit.
+- **Medien:** Audiodatei in den Kanal streamen, Kanal als WAV aufnehmen
+  (auch automatisch beim Betreten), Aufnahmen speichern und löschen.
+- **Audio:** Verstärkungsregelung, Rauschunterdrückung, Echounterdrückung,
+  Stereo-Position pro Sprecher, räumliches Hören, Mikrofonpegel.
+- **Benutzer:** Abonnements (Sprache, Nachrichten, Medien) je Benutzer,
+  Nutzerwatcher, Operator-Status umschalten.
+- **Benachrichtigungen:** Regeln pro Ereignis, Server, Kanal und Benutzer mit
+  Stichwort, Vibration, Systembenachrichtigungen, Stumm-Zeitplan für das
+  Mikrofon, Aussprache-Wörterbuch für Ansagen.
+- **Verlauf und Statistik:** Sitzungsverlauf, Redezeit je Sprecher,
+  Verbindungs- und Serverstatistik.
+- **Verwaltung:** Servername, Willkommensnachricht und Höchstzahl ändern,
+  Benutzerkonten anlegen, löschen und auflisten, Sperrliste mit Aufheben und
+  IP-Sperre.
+- **Sicherung:** Einstellungen, Server, Lesezeichen und Notizen sichern und
+  wiederherstellen (Passwörter nur auf Wunsch).
+- Die reine Logik steht in `src/teamtalk_vo/core.py` und ist mit
+  `tests/test_android_core.py` getestet.
+
 2026-12-16 (v11.4.0)
 Android-App: lauffähig, mit echtem TeamTalk-SDK und signierter APK
 

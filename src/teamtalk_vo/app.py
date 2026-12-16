@@ -1,7 +1,7 @@
 """TeamTalk VO Client für Android (Toga/BeeWare).
 
 Fünf Tabs (mehr erlaubt die Android-Navigationsleiste nicht):
-Verbindung, Kanäle, Benutzer, Chat, Audio. Alle Bedienelemente sind native
+Verbindung, Kanäle, Chat, Audio und Mehr (alle weiteren Bereiche, siehe more.py). Alle Bedienelemente sind native
 Android-Views, die TalkBack direkt vorliest; Statuszeilen sind Live Regions,
 wichtige Ereignisse werden zusätzlich angesagt.
 """
@@ -11,6 +11,7 @@ import asyncio
 import dataclasses
 import json
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -18,9 +19,11 @@ import toga
 from toga.style import Pack
 from toga.style.pack import COLUMN, ROW
 
-from . import android
+from . import android, core
+from .more import MoreMixin
 from .servers import Server, ServerList
-from .tt import STATUS_AWAY, STATUS_ONLINE, TeamTalkClient, UserRight, format_size
+from .tt import (STATUS_AWAY, STATUS_ONLINE, Subscription, TeamTalkClient, UserRight,
+                 format_size)
 
 ROOT_LABEL = "Hauptkanal"
 NEW_SERVER = "Neuer Server"
@@ -53,7 +56,7 @@ def _unique(labels: dict, label: str, value) -> None:
     labels[label] = value
 
 
-class TeamTalkVOApp(toga.App):
+class TeamTalkVOApp(MoreMixin, toga.App):
     # ------------------------------------------------------------------
     # Aufbau
     # ------------------------------------------------------------------
@@ -63,6 +66,7 @@ class TeamTalkVOApp(toga.App):
         self.servers = ServerList(data / "servers.json")
         self._settings_path = data / "settings.json"
         self.settings = self._load_settings()
+        self._init_features()
         self.client = TeamTalkClient(self._on_tt_event)
         self._channel_ids: dict[str, int] = {}
         self._user_ids: dict[str, int] = {}
@@ -80,9 +84,9 @@ class TeamTalkVOApp(toga.App):
             content=[
                 ("Verbindung", self._scroll(self._build_connection())),
                 ("Kanäle", self._scroll(self._build_channels())),
-                ("Benutzer", self._scroll(self._build_users())),
                 ("Chat", self._build_chat()),
                 ("Audio", self._scroll(self._build_audio())),
+                ("Mehr", self._build_more()),
             ],
             style=Pack(flex=1),
         )
@@ -91,7 +95,7 @@ class TeamTalkVOApp(toga.App):
         self.main_window.show()
 
         for label in (self.status, self.channel_status, self.user_status, self.chat_last,
-                      self.audio_status, self.file_status):
+                      self.audio_status, self.file_status, self.import_status):
             android.set_live_region(label)
         self._refresh_server_choice(select=self.settings.get("last_server"))
         last = self.settings.get("last_form")
@@ -101,6 +105,11 @@ class TeamTalkVOApp(toga.App):
         self._set_connected_ui(False)
         self._ready = True
         self._apply_audio_settings()
+        self._loop_ticks = 0
+        link = android.incoming_link()
+        if link:
+            self._import_text(link)
+        self._maybe_autoconnect()
 
     async def on_running(self) -> None:
         """Läuft, sobald die echte Ereignisschleife aktiv ist."""
@@ -122,6 +131,15 @@ class TeamTalkVOApp(toga.App):
         self.f_user = toga.TextInput(placeholder="Benutzername")
         self.f_pass = toga.PasswordInput(placeholder="Passwort")
         self.f_encrypted = toga.Switch("Verschlüsselt")
+        self.f_channel = toga.TextInput(placeholder="Kanal nach Anmeldung betreten (Pfad, optional)")
+        self.f_channel_join_pw = toga.PasswordInput(placeholder="Kanalpasswort (optional)")
+        self.f_favorite = toga.Switch("Als Favorit oben in der Liste")
+        self.sw_autoconnect = toga.Switch("Beim Start automatisch mit dem letzten Server verbinden",
+                                          value=self.settings.get("auto_connect", False),
+                                          on_change=self._on_autoconnect_setting)
+        self.f_import = toga.TextInput(placeholder="tt://-Link oder Beitrittscode", style=Pack(flex=1))
+        android.set_description(self.f_import, "tt-Link oder Beitrittscode")
+        self.import_status = toga.Label("", style=Pack(margin_top=4))
         self.sw_reconnect = toga.Switch("Automatisch neu verbinden",
                                         value=self.settings.get("auto_reconnect", True),
                                         on_change=self._on_reconnect_setting)
@@ -144,7 +162,8 @@ class TeamTalkVOApp(toga.App):
         for caption, widget in (("Name", self.f_name), ("Server", self.f_host),
                                 ("TCP-Port", self.f_tcp), ("UDP-Port", self.f_udp),
                                 ("Nickname", self.f_nick), ("Benutzername", self.f_user),
-                                ("Passwort", self.f_pass)):
+                                ("Passwort", self.f_pass), ("Startkanal", self.f_channel),
+                                ("Kanalpasswort", self.f_channel_join_pw)):
             widget.style.update(flex=1)
             android.set_description(widget, caption)
             fields.append(_row(toga.Label(caption, style=Pack(width=120)), widget))
@@ -152,11 +171,21 @@ class TeamTalkVOApp(toga.App):
             _row(self.server_choice),
             *fields,
             _row(self.f_encrypted),
+            _row(self.f_favorite),
             _row(self.sw_reconnect),
+            _row(self.sw_autoconnect),
             _row(self.btn_connect, self.btn_disconnect),
             _row(self.btn_save, self.btn_delete),
             self.status,
             self.server_info,
+            _heading("Server importieren"),
+            _row(self.f_import),
+            _row(toga.Button("Importieren", on_press=self._on_import, style=Pack(flex=1)),
+                 toga.Button("Aus Zwischenablage", on_press=self._on_import_clipboard,
+                             style=Pack(flex=1))),
+            _row(toga.Button(".tt-Datei öffnen", on_press=self._on_import_file, style=Pack(flex=1)),
+                 toga.Button("Link teilen", on_press=self._on_share_link, style=Pack(flex=1))),
+            self.import_status,
             _heading("Mein Status"),
             _row(self.f_new_nick),
             _row(self.btn_nick),
@@ -246,6 +275,19 @@ class TeamTalkVOApp(toga.App):
         self.btn_kick_server = toga.Button("Vom Server werfen", on_press=self._on_kick_server,
                                            style=Pack(flex=1))
         self.btn_ban = toga.Button("Bannen", on_press=self._on_ban, style=Pack(flex=1))
+        self.sw_sub_voice = toga.Switch("Sprache dieses Benutzers empfangen", value=True,
+                                        on_change=lambda w: self._on_subscription(
+                                            w, Subscription.SUBSCRIBE_VOICE))
+        self.sw_sub_msg = toga.Switch("Private Nachrichten dieses Benutzers empfangen", value=True,
+                                      on_change=lambda w: self._on_subscription(
+                                          w, Subscription.SUBSCRIBE_USER_MSG))
+        self.sw_sub_media = toga.Switch("Mediendateien dieses Benutzers empfangen", value=True,
+                                        on_change=lambda w: self._on_subscription(
+                                            w, Subscription.SUBSCRIBE_MEDIAFILE))
+        self.sw_fav_user = toga.Switch("Benutzer beobachten (Nutzerwatcher)",
+                                       on_change=self._on_fav_user)
+        self.btn_op_user = toga.Button("Als Kanaloperator umschalten", on_press=self._on_toggle_op,
+                                       style=Pack(flex=1))
         self.user_status = toga.Label("", style=Pack(margin_top=8))
         self.f_broadcast = toga.TextInput(placeholder="Rundruf an alle Benutzer", style=Pack(flex=1))
         android.set_description(self.f_broadcast, "Rundruf an alle Benutzer")
@@ -258,7 +300,13 @@ class TeamTalkVOApp(toga.App):
             _row(self.sw_user_mute),
             toga.Label("Lautstärke dieses Benutzers"),
             _row(self.sl_user_volume),
+            _row(self.sw_fav_user),
+            _heading("Abonnements"),
+            _row(self.sw_sub_voice),
+            _row(self.sw_sub_msg),
+            _row(self.sw_sub_media),
             _heading("Moderation (je nach Rechten)"),
+            _row(self.btn_op_user),
             _row(self.btn_move),
             _row(self.btn_kick_channel),
             _row(self.btn_kick_server, self.btn_ban),
@@ -344,6 +392,9 @@ class TeamTalkVOApp(toga.App):
         while True:
             try:
                 self.client.pump()
+                self._loop_ticks += 1
+                if self._loop_ticks % 400 == 0:
+                    self._check_mute_schedule()
                 if self._dirty:
                     self._dirty = False
                     self._refresh_lists()
@@ -377,12 +428,29 @@ class TeamTalkVOApp(toga.App):
         if not self.client.sound_input_ok:
             self.audio_status.text = "Mikrofon noch nicht bereit – wird beim Sprechen geöffnet"
         self._apply_audio_settings()
+        self.autoreply.reset()
+        self.talk.reset()
+        self._record_event("connect", f"Verbunden mit {name}")
+        self._say("connected", f"Angemeldet bei {name}" if name else "Angemeldet")
+        if self.settings.get("keep_alive", True):
+            android.keep_alive(True)
+        android.request_notification_permission(self)
+        self._apply_effects()
+        if self.settings.get("spatial"):
+            self.client.enable_3d(True)
+        self._load_chat_history()
 
     def _ev_synced(self) -> None:
         self._join_after_login()
         self._dirty = True
 
     def _join_after_login(self) -> None:
+        server = self._active_server
+        if server is not None and server.channel and not self._reconnecting_join_done():
+            cid = self.client.channel_id_for_path(server.channel)
+            if cid:
+                self.client.join_channel(cid, server.channel_password)
+                return
         if self.client.my_channel_id > 0:
             return  # Server hat uns bereits in einen Startkanal gesetzt
         target = 0
@@ -392,6 +460,10 @@ class TeamTalkVOApp(toga.App):
                     target = c.id
                     break
         self.client.join_channel(target or self.client.root_channel_id or self._root_channel_id())
+
+    def _reconnecting_join_done(self) -> bool:
+        """Beim Wiederverbinden zählt der zuletzt besuchte Kanal mehr als der Startkanal."""
+        return bool(self._last_channel_path)
 
     def _ev_connect_failed(self, message: str = "") -> None:
         if self._reconnecting:
@@ -407,6 +479,9 @@ class TeamTalkVOApp(toga.App):
         self._set_connected_ui(False)
 
     def _ev_connection_lost(self) -> None:
+        android.keep_alive(False)
+        self._record_event("disconnect", "Verbindung verloren")
+        self._say("disconnected", "Verbindung verloren")
         self._set_connected_ui(False)
         if self.sw_reconnect.value and self._active_server is not None:
             self._reconnecting = True
@@ -422,6 +497,8 @@ class TeamTalkVOApp(toga.App):
             self._start_connect(self._active_server, reconnect=True)
 
     def _ev_kicked(self) -> None:
+        self._record_event("kicked", "Vom Server geworfen")
+        android.keep_alive(False)
         self._reconnecting = False
         self._active_server = None
         self._set_status("Vom Server geworfen", announce=True)
@@ -432,6 +509,8 @@ class TeamTalkVOApp(toga.App):
         self._dirty = True
 
     def _ev_disconnected(self) -> None:
+        android.keep_alive(False)
+        self._record_event("disconnect", "Getrennt")
         self._set_status("Getrennt", announce=True)
         self._set_connected_ui(False)
 
@@ -442,7 +521,16 @@ class TeamTalkVOApp(toga.App):
         msg = f"Kanal betreten: {label}"
         if channel and channel.topic:
             msg += f". Thema: {channel.topic}"
-        android.announce(msg)
+        note = self.notes.get(self._server_key(), self._last_channel_path)
+        if note:
+            msg += f". Notiz: {note}"
+        self._say("channel_join", msg, channel=label)
+        self._record_event("channel_join", f"Kanal betreten: {label}", channel=label)
+        for u in self.client.users_in_channel(channel_id):
+            if u.id != self.client.my_user_id:
+                self._apply_stereo_prefs(u)
+        if self.settings.get("auto_record") and not self.client.recording:
+            self._start_recording()
         self._dirty = True
 
     def _ev_join_failed(self, message: str = "") -> None:
@@ -451,19 +539,40 @@ class TeamTalkVOApp(toga.App):
         android.announce(msg)
 
     def _ev_user_joined_my_channel(self, user) -> None:
-        android.announce(f"{user.display_name} ist gekommen")
+        self._say("user_join", f"{user.display_name} ist gekommen", user=user.display_name,
+                  channel=self._channel_label(user.channel_id))
+        self._record_event("user_login", f"{user.display_name} betritt den Kanal",
+                           user=user.display_name, channel=self._channel_label(user.channel_id))
+        self._apply_stereo_prefs(user)
         self._dirty = True
 
     def _ev_user_left_my_channel(self, user) -> None:
-        android.announce(f"{user.display_name} ist gegangen")
+        self.talk.stop(user.id, time.time())
+        self._say("user_leave", f"{user.display_name} ist gegangen", user=user.display_name)
         self._dirty = True
 
     def _ev_user_logged_in(self, user) -> None:
         self._log(f"{user.display_name} hat sich angemeldet")
+        self._record_event("user_login", f"{user.display_name} angemeldet", user=user.display_name)
+        if core.watched(self.settings.get("watch_names", []), user.nickname, user.username):
+            self._say("user_login", f"Beobachteter Benutzer {user.display_name} ist online",
+                      user=user.display_name, background_title="Nutzerwatcher")
+        else:
+            self._say("user_login", f"{user.display_name} hat sich angemeldet", user=user.display_name)
         self._dirty = True
 
     def _ev_user_logged_out(self, user) -> None:
         self._log(f"{user.display_name} hat sich abgemeldet")
+        self._record_event("user_logout", f"{user.display_name} abgemeldet", user=user.display_name)
+        if core.watched(self.settings.get("watch_names", []), user.nickname, user.username):
+            self._say("user_logout", f"Beobachteter Benutzer {user.display_name} ist offline",
+                      user=user.display_name, background_title="Nutzerwatcher")
+        else:
+            self._say("user_logout", f"{user.display_name} hat sich abgemeldet", user=user.display_name)
+        self._dirty = True
+
+    def _ev_user_state(self, user) -> None:
+        self.talk.update(user.id, user.display_name, user.talking, time.time())
         self._dirty = True
 
     def _ev_text_message(self, kind: str, sender: str, sender_id: int, text: str, own: bool) -> None:
@@ -474,9 +583,24 @@ class TeamTalkVOApp(toga.App):
         else:
             line = f"{sender}: {text}"
         self._log(line)
-        if not own:
-            self.chat_last.text = line
-            android.announce(line)
+        key = self._server_key()
+        if self.settings.get("save_history", True):
+            if kind == "private":
+                self.chat_history.append(key, line, "private", partner=sender)
+            else:
+                self.chat_history.append(key, line, kind)
+        if own:
+            return
+        self.chat_last.text = line
+        event = {"private": "private_msg", "broadcast": "broadcast"}.get(kind, "chat_message")
+        self._say(event, line, user=sender, message=text,
+                  background_title=("Private Nachricht" if kind == "private" else ""))
+        if kind == "private":
+            me = self.client.users.get(self.client.my_user_id)
+            away = bool(me and me.away)
+            if self.autoreply.should_reply(sender_id, bool(self.settings.get("auto_reply_enabled")), away):
+                self.client.send_private_message(
+                    sender_id, self.settings.get("auto_reply_message", "Ich bin gerade nicht erreichbar."))
 
     def _ev_command_ok(self, message: str) -> None:
         self.user_status.text = f"{message}: erledigt"
@@ -705,7 +829,7 @@ class TeamTalkVOApp(toga.App):
     # ------------------------------------------------------------------
 
     def _refresh_server_choice(self, select: str | None = None) -> None:
-        labels = [NEW_SERVER] + [s.label for s in self.servers.servers]
+        labels = [NEW_SERVER] + [s.label for s in self.servers.sorted()]
         self.server_choice.items = labels
         self.server_choice.value = select if select in labels else NEW_SERVER
 
@@ -723,6 +847,9 @@ class TeamTalkVOApp(toga.App):
         self.f_user.value = server.username
         self.f_pass.value = server.password
         self.f_encrypted.value = server.encrypted
+        self.f_channel.value = server.channel
+        self.f_channel_join_pw.value = server.channel_password
+        self.f_favorite.value = server.favorite
 
     def _server_from_form(self) -> Server | None:
         host = (self.f_host.value or "").strip()
@@ -741,6 +868,10 @@ class TeamTalkVOApp(toga.App):
             username=(self.f_user.value or "").strip(),
             password=self.f_pass.value or "",
             encrypted=bool(self.f_encrypted.value),
+            channel=(self.f_channel.value or "").strip(),
+            channel_password=self.f_channel_join_pw.value or "",
+            favorite=bool(self.f_favorite.value),
+            join_code=getattr(self, "_form_join_code", ""),
         )
 
     def _on_save(self, widget) -> None:
@@ -811,6 +942,144 @@ class TeamTalkVOApp(toga.App):
         mode = STATUS_AWAY if self.sw_away.value else STATUS_ONLINE
         if self.client.change_status(mode, (self.f_status_msg.value or "").strip()):
             android.announce("Status wird gesetzt")
+
+    # ------------------------------------------------------------------
+    # Import: tt://-Link, .tt-Datei, Beitrittscode
+    # ------------------------------------------------------------------
+
+    def _import_say(self, text: str) -> None:
+        self.import_status.text = text
+        android.announce(text)
+
+    def _on_import(self, widget) -> None:
+        self._import_text((self.f_import.value or "").strip())
+
+    def _on_import_clipboard(self, widget) -> None:
+        text = android.clipboard_text().strip()
+        if not text:
+            self._import_say("Die Zwischenablage ist leer")
+            return
+        self.f_import.value = text[:500]
+        self._import_text(text)
+
+    def _import_text(self, text: str) -> None:
+        """tt://-Link, .tt-XML oder Beitrittscode in die Eingabefelder übernehmen."""
+        parsed = core.parse_server_text(text)
+        if parsed is not None:
+            self._fill_from_parsed(parsed)
+        elif core.looks_like_join_code(text):
+            self._import_say("Beitrittscode wird aufgelöst …")
+
+            def work():
+                try:
+                    result = core.resolve_join_code(text)
+                except core.JoinCodeError as exc:
+                    self._loop.call_soon_threadsafe(self._import_say, f"Code nicht auflösbar: {exc}")
+                    return
+                if result is None:
+                    self._loop.call_soon_threadsafe(self._import_say, "Unbekannter Beitrittscode")
+                else:
+                    self._loop.call_soon_threadsafe(self._fill_from_parsed, result)
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            self._import_say("Das ist weder ein tt-Link noch ein Beitrittscode")
+
+    def _fill_from_parsed(self, p: core.ParsedServer) -> None:
+        self._fill_form(Server(
+            name=p.name, host=p.host, tcp_port=p.tcp_port, udp_port=p.udp_port,
+            nickname=p.nickname or self.f_nick.value or "", username=p.username,
+            password=p.password, encrypted=p.encrypted, channel=p.channel,
+            channel_password=p.channel_password, join_code=p.join_code))
+        self._form_join_code = p.join_code
+        self._import_say(f"Server {p.name or p.host} übernommen. Mit Verbinden anmelden "
+                         "oder mit Server speichern merken.")
+
+    def _on_import_file(self, widget) -> None:
+        def picked(uri):
+            if uri is None:
+                return
+            cache = Path(self.paths.cache) / "import.tt"
+            cache.parent.mkdir(parents=True, exist_ok=True)
+
+            def read():
+                try:
+                    text = cache.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    self._import_say(f"Datei nicht lesbar: {exc}")
+                    return
+                self._import_text(text.strip())
+            self._copy_in_background(lambda: android.copy_uri_to_file(uri, str(cache)), "", after=read)
+        android.pick_file(self, picked)
+
+    def _on_share_link(self, widget) -> None:
+        server = self._server_from_form()
+        if server is None:
+            return
+        link = core.build_tt_url(core.ParsedServer(
+            host=server.host, tcp_port=server.tcp_port, udp_port=server.udp_port,
+            encrypted=server.encrypted, username=server.username, password="",
+            channel=server.channel))
+        android.share_text(self, "TeamTalk-Server", link)
+
+    def _on_autoconnect_setting(self, widget) -> None:
+        if self._ready:
+            self._save_setting("auto_connect", bool(widget.value))
+
+    def _maybe_autoconnect(self) -> None:
+        if not self.settings.get("auto_connect"):
+            return
+        server = self.servers.find(self.settings.get("last_server", ""))
+        if server is not None:
+            self._on_connect(None)
+
+    def _load_chat_history(self) -> None:
+        """Die letzten gespeicherten Kanalnachrichten in den Chatverlauf laden."""
+        if not self.settings.get("save_history", True) or self.chat_log.value:
+            return
+        entries = self.chat_history.load(self._server_key())[-30:]
+        if entries:
+            self.chat_log.value = "".join(f"{e['ts'][11:16]} {e['text']}\n" for e in entries)
+            self.chat_log.scroll_to_bottom()
+
+    # ------------------------------------------------------------------
+    # Benutzer: Abonnements, Beobachten, Operator
+    # ------------------------------------------------------------------
+
+    def _on_subscription(self, widget, mask: int) -> None:
+        u = self._selected_user()
+        if u is not None and not getattr(self, "_syncing_user", False):
+            self.client.set_subscription(u.id, mask, bool(widget.value))
+
+    def _sync_user_toggles(self) -> None:
+        u = self._selected_user()
+        self._syncing_user = True
+        try:
+            if u is not None:
+                self.sw_sub_voice.value = bool(u.subscriptions & Subscription.SUBSCRIBE_VOICE)
+                self.sw_sub_msg.value = bool(u.subscriptions & Subscription.SUBSCRIBE_USER_MSG)
+                self.sw_sub_media.value = bool(u.subscriptions & Subscription.SUBSCRIBE_MEDIAFILE)
+                self.sw_fav_user.value = core.watched(self.settings.get("watch_names", []),
+                                                      u.nickname, u.username)
+        finally:
+            self._syncing_user = False
+
+    def _on_fav_user(self, widget) -> None:
+        u = self._selected_user()
+        if u is None or getattr(self, "_syncing_user", False):
+            return
+        name = u.nickname or u.username
+        names = [n for n in self.settings.get("watch_names", []) if n.lower() != name.lower()]
+        if widget.value:
+            names.append(name)
+        self._save_setting("watch_names", names)
+        android.announce(f"{name} wird {'beobachtet' if widget.value else 'nicht mehr beobachtet'}")
+
+    def _on_toggle_op(self, widget) -> None:
+        u = self._require_user()
+        if u is None or u.channel_id <= 0:
+            return
+        now_op = self.client.is_channel_operator(u.id, u.channel_id)
+        self.client.set_channel_operator(u.id, u.channel_id, not now_op)
 
     # ------------------------------------------------------------------
     # Kanäle
@@ -938,6 +1207,7 @@ class TeamTalkVOApp(toga.App):
 
     def _on_user_chosen(self, widget) -> None:
         self._show_user_details()
+        self._sync_user_toggles()
 
     def _require_user(self):
         u = self._selected_user()
