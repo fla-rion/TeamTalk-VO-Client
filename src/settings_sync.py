@@ -10,6 +10,7 @@ Sicherheitsmodell:
 from __future__ import annotations
 
 import hashlib
+import dataclasses
 import hmac
 import json
 import platform
@@ -138,6 +139,60 @@ def _hmac_sign(secret: bytes, payload: bytes) -> str:
 def _hmac_verify(secret: bytes, payload: bytes, signature: str) -> bool:
     expected = hmac.new(secret, payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
+
+
+# ── Verschlüsselung der Server-Passwörter im Sync ─────────────────────────
+# Die Verbindung ist nur HMAC-signiert, nicht verschlüsselt. Passwörter werden
+# deshalb zusätzlich mit einem aus dem Kopplungsgeheimnis abgeleiteten Schlüssel
+# verschlüsselt (HMAC-SHA256 im Zählermodus, nur Standardbibliothek; die
+# Authentizität sichert die Signatur des gesamten Pakets). Gleicher Algorithmus
+# wie in der Android-App (core.seal_secrets / open_secrets).
+
+_SECRET_FIELDS = ("password", "channel_password", "elevenlabs_api_key")
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    return out[:length]
+
+
+def _seal_secrets(secret: bytes, values: Dict[str, str]) -> str:
+    import base64
+    import os as _os
+    key = hmac.new(secret, b"ttvoc-sync-secrets-v1", hashlib.sha256).digest()
+    nonce = _os.urandom(16)
+    plain = json.dumps(values, ensure_ascii=False).encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(plain, _keystream(key, nonce, len(plain))))
+    return base64.b64encode(nonce + cipher).decode("ascii")
+
+
+def _open_secrets(secret: bytes, blob: str) -> Dict[str, str]:
+    import base64
+    raw = base64.b64decode(blob)
+    nonce, cipher = raw[:16], raw[16:]
+    key = hmac.new(secret, b"ttvoc-sync-secrets-v1", hashlib.sha256).digest()
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher))))
+    data = json.loads(plain.decode("utf-8"))
+    return {k: str(v) for k, v in data.items() if k in _SECRET_FIELDS} if isinstance(data, dict) else {}
+
+
+def _seal_payload_for_peer(payload: Dict[str, Any], secret: bytes) -> Dict[str, Any]:
+    """Ersetzt die Klartext-Passwörter (_secrets) je Profil durch verschlüsselte."""
+    profiles = payload.get("server_profiles")
+    if not isinstance(profiles, list):
+        return payload
+    out = []
+    for p in profiles:
+        p = dict(p)
+        values = p.pop("_secrets", None)
+        if values:
+            p["secret_enc"] = _seal_secrets(secret, values)
+        out.append(p)
+    return {**payload, "server_profiles": out}
 
 
 def _send_framed(sock: socket.socket, data: bytes) -> None:
@@ -627,6 +682,7 @@ class SyncChannel:
                 return
 
             # Schritt 3: HMAC-signiertes Payload senden
+            payload = _seal_payload_for_peer(payload, secret)
             payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             sig = _hmac_sign(secret, payload_bytes)
             envelope = json.dumps({"msg": payload_bytes.decode("utf-8"), "sig": sig}).encode("utf-8")
@@ -960,9 +1016,9 @@ class SettingsSyncManager:
                 profiles = []
                 for p in self._server_store.items():
                     d = _asdict(p)
-                    # Passwörter niemals synchronisieren
-                    d.pop("password", None)
-                    d.pop("channel_password", None)
+                    # Passwörter gehen nur verschlüsselt raus (siehe _seal_payload_for_peer)
+                    d["_secrets"] = {k: d.pop(k, "") for k in _SECRET_FIELDS
+                                     if d.get(k)}
                     profiles.append(d)
                 payload["server_profiles"] = profiles
             except Exception:
@@ -1039,19 +1095,37 @@ class SettingsSyncManager:
                 from ui.models import ServerProfile
                 from dataclasses import fields as _fields
                 valid_names = {f.name for f in _fields(ServerProfile)}
-                existing_hosts = {
-                    f"{p.host}:{p.tcp_port}" for p in self._server_store.items()
+                existing = {
+                    f"{p.host}:{p.tcp_port}": i
+                    for i, p in enumerate(self._server_store.items())
                 }
+                peer_secret_hex = load_sync_secret(peer_id)
+                peer_secret = bytes.fromhex(peer_secret_hex) if peer_secret_hex else None
                 for pd in payload["server_profiles"]:
                     filtered = {k: v for k, v in pd.items() if k in valid_names}
-                    filtered.pop("password", None)
-                    filtered.pop("channel_password", None)
-                    key = f"{filtered.get('host', '')}:{filtered.get('tcp_port', 0)}"
-                    if key not in existing_hosts:
+                    for k in _SECRET_FIELDS:
+                        filtered.pop(k, None)
+                    sec_vals: Dict[str, str] = {}
+                    if pd.get("secret_enc") and peer_secret:
                         try:
-                            self._server_store.add(ServerProfile(**filtered))
+                            sec_vals = _open_secrets(peer_secret, str(pd["secret_enc"]))
                         except Exception:
-                            pass
+                            sec_vals = {}
+                    filtered.setdefault("password", "")
+                    key = f"{filtered.get('host', '')}:{filtered.get('tcp_port', 0)}"
+                    try:
+                        if key not in existing:
+                            self._server_store.add(ServerProfile(**{**filtered, **{
+                                k: v for k, v in sec_vals.items() if k in valid_names}}))
+                        elif sec_vals:
+                            idx = existing[key]
+                            cur = self._server_store.items()[idx]
+                            upd = {k: v for k, v in sec_vals.items()
+                                   if k in valid_names and v and v != getattr(cur, k, "")}
+                            if upd:
+                                self._server_store.update(idx, dataclasses.replace(cur, **upd))
+                    except Exception:
+                        pass
                 changed = True
             except Exception:
                 pass

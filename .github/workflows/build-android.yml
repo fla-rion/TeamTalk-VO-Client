@@ -10,6 +10,10 @@ on:
         description: 'Version-Tag (z.B. v10.3.0)'
         required: false
         default: 'manual'
+      publish:
+        description: 'Release auf GitHub und Gitea veröffentlichen (aus = nur signiertes APK als Artefakt)'
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -61,6 +65,12 @@ jobs:
           version = m.group(1) if m else "unknown"
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"version={version}\n")
+
+      - name: Release-Tag in die App schreiben (für den In-App-Updater)
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "RELEASE = \"$TAG\"" > src/teamtalk_vo/_build.py
+          cat src/teamtalk_vo/_build.py
 
       - name: TeamTalk-Android-SDK holen
         # TeamTalk5.jar + libTeamTalk5-jni.so aus der offiziellen
@@ -134,7 +144,15 @@ jobs:
           "$BT/apksigner" verify --verbose "$APK"
           rm -f "$KEYSTORE_PATH" "$RUNNER_TEMP/aligned.apk"
 
+      - name: Signiertes APK als Artefakt ablegen (ohne Veröffentlichung)
+        if: ${{ github.event.inputs.publish == 'false' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-signiert
+          path: dist/${{ steps.apk.outputs.apk_name }}
+
       - name: GitHub Release erstellen und APK hochladen
+        if: ${{ github.event.inputs.publish != 'false' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
@@ -151,6 +169,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Gitea Release synchronisieren
+        if: ${{ github.event.inputs.publish != 'false' }}
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |

@@ -26,3 +26,5 @@ node_modules/
 libs/android/
 .briefcase/
 logs/
+
+src/teamtalk_vo/_build.py

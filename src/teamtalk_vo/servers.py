@@ -17,6 +17,11 @@ class Server:
     username: str = ""
     password: str = ""
     encrypted: bool = False
+    channel: str = ""           # Kanalpfad, der nach der Anmeldung betreten wird
+    channel_password: str = ""
+    join_code: str = ""
+    favorite: bool = False
+    client_name: str = ""
 
     @property
     def label(self) -> str:
@@ -58,6 +63,10 @@ class ServerList:
     def remove(self, label: str) -> None:
         self.servers = [s for s in self.servers if s.label != label]
         self.save()
+
+    def sorted(self) -> List["Server"]:
+        """Favoriten zuerst, dann alphabetisch."""
+        return sorted(self.servers, key=lambda s: (not s.favorite, s.label.lower()))
 
     def find(self, label: str):
         return next((s for s in self.servers if s.label == label), None)
