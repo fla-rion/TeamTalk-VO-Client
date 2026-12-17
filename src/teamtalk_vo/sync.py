@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from . import core
+
 SYNC_PORT = 19882
 MDNS_TYPE = "_ttvocsync._tcp.local."
 MAX_MESSAGE = 10 * 1024 * 1024
@@ -386,7 +388,7 @@ class SyncService:
             if not ack or ack.get("type") != "ident_ok":
                 done(False, "Das Gerät hat die Kopplung nicht erkannt")
                 return
-            body = json.dumps(payload, ensure_ascii=False)
+            body = json.dumps(core.seal_payload(payload, secret), ensure_ascii=False)
             _send_json(sock, {"msg": body, "sig": sign(secret, body.encode("utf-8"))})
             resp = _recv_json(sock, 15.0)
             ok = bool(resp) and resp.get("type") == "ack"
@@ -449,7 +451,7 @@ class SyncService:
                 return
             _send_json(conn, {"type": "ack", "msg": "OK"})
             self.store.upsert(peer, host=host, last_sync=time.time())
-            self._apply(peer, payload)
+            self._apply(peer, core.unseal_payload(payload, bytes.fromhex(dev["secret"])))
         except Exception:
             pass
         finally:

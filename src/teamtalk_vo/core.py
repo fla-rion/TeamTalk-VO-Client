@@ -7,7 +7,11 @@ tt://-Links, .tt-Dateien, Beitrittscodes und Einstellungs-Sicherung.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import os
 import re
 import time
 import urllib.error
@@ -578,24 +582,75 @@ BACKUP_FILES = ("servers.json", "settings.json", "bookmarks.json", "channel_note
                 "saved_messages.json")
 
 
-def make_backup(data_dir: Path, include_passwords: bool = False) -> str:
+KDF_ROUNDS = 400_000
+
+
+def _backup_key(passphrase: str, salt: bytes, rounds: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, rounds, 32)
+
+
+def _encrypt_text(text: str, passphrase: str) -> str:
+    salt, nonce = os.urandom(16), os.urandom(16)
+    key = _backup_key(passphrase, salt, KDF_ROUNDS)
+    plain = text.encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(plain, _keystream(key, nonce, len(plain))))
+    tag = hmac.new(key, b"ttvoc-backup-v2" + nonce + cipher, hashlib.sha256).digest()
+    return json.dumps({"version": 2, "encrypted": True, "kdf": "pbkdf2-sha256", "rounds": KDF_ROUNDS,
+                       "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode(),
+                       "data": base64.b64encode(cipher).decode(), "tag": base64.b64encode(tag).decode()})
+
+
+def backup_is_encrypted(text: str) -> bool:
+    try:
+        return bool(json.loads(text).get("encrypted"))
+    except (ValueError, AttributeError):
+        return False
+
+
+def _decrypt_text(envelope: dict, passphrase: str) -> str:
+    try:
+        salt = base64.b64decode(envelope["salt"])
+        nonce = base64.b64decode(envelope["nonce"])
+        cipher = base64.b64decode(envelope["data"])
+        tag = base64.b64decode(envelope["tag"])
+        rounds = int(envelope.get("rounds", KDF_ROUNDS))
+    except (KeyError, ValueError, TypeError):
+        raise ValueError("Keine gültige Sicherung")
+    key = _backup_key(passphrase, salt, rounds)
+    good = hmac.new(key, b"ttvoc-backup-v2" + nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(good, tag):
+        raise ValueError("Falsches Passwort oder beschädigte Sicherung")
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher))))
+    return plain.decode("utf-8")
+
+
+def make_backup(data_dir: Path, include_passwords: bool = True, passphrase: str = "") -> str:
+    """Sicherung als JSON. Mit Passphrase wird alles verschlüsselt (empfohlen, wenn Passwörter
+    enthalten sind)."""
     data_dir = Path(data_dir)
     files = {}
     for name in BACKUP_FILES:
         content = read_json(data_dir / name, [] if name in ("servers.json", "bookmarks.json",
                                                             "saved_messages.json") else {})
         if name == "servers.json" and not include_passwords:
-            content = [{**s, "password": ""} for s in content if isinstance(s, dict)]
+            content = [{**s, "password": "", "channel_password": ""} for s in content if isinstance(s, dict)]
         files[name] = content
-    return json.dumps({"version": BACKUP_VERSION, "files": files}, ensure_ascii=False, indent=1)
+    text = json.dumps({"version": BACKUP_VERSION, "files": files}, ensure_ascii=False, indent=1)
+    return _encrypt_text(text, passphrase) if passphrase else text
 
 
-def restore_backup(data_dir: Path, text: str) -> List[str]:
+def restore_backup(data_dir: Path, text: str, passphrase: str = "") -> List[str]:
     """Stellt eine Sicherung wieder her; liefert die wiederhergestellten Dateien."""
     try:
         payload = json.loads(text)
+        if isinstance(payload, dict) and payload.get("encrypted"):
+            if not passphrase:
+                raise ValueError("Die Sicherung ist verschlüsselt: Passwort eingeben")
+            payload = json.loads(_decrypt_text(payload, passphrase))
         files = payload["files"]
-    except (ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
+        raise ValueError("Keine gültige Sicherung")
+    except json.JSONDecodeError:
         raise ValueError("Keine gültige Sicherung")
     restored = []
     for name in BACKUP_FILES:
@@ -751,6 +806,75 @@ _SYNC_SERVER_KEYS = ("name", "host", "tcp_port", "udp_port", "nickname", "userna
                      "client_name", "channel")
 
 
+SECRET_FIELDS = ("password", "channel_password")
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    return out[:length]
+
+
+def seal_secrets(secret: bytes, values: dict) -> str:
+    """Verschlüsselt Passwörter mit dem Kopplungsgeheimnis (wie der Desktop-Client).
+
+    HMAC-SHA256 im Zählermodus; die Echtheit sichert die Signatur des Gesamtpakets."""
+    key = hmac.new(secret, b"ttvoc-sync-secrets-v1", hashlib.sha256).digest()
+    nonce = os.urandom(16)
+    plain = json.dumps(values, ensure_ascii=False).encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(plain, _keystream(key, nonce, len(plain))))
+    return base64.b64encode(nonce + cipher).decode("ascii")
+
+
+def open_secrets(secret: bytes, blob: str) -> dict:
+    raw = base64.b64decode(blob)
+    nonce, cipher = raw[:16], raw[16:]
+    key = hmac.new(secret, b"ttvoc-sync-secrets-v1", hashlib.sha256).digest()
+    plain = bytes(a ^ b for a, b in zip(cipher, _keystream(key, nonce, len(cipher))))
+    data = json.loads(plain.decode("utf-8"))
+    if not isinstance(data, dict):
+        return {}
+    return {k: str(v) for k, v in data.items() if k in SECRET_FIELDS + ("elevenlabs_api_key",)}
+
+
+def seal_payload(payload: dict, secret: bytes) -> dict:
+    """Ersetzt die Klartext-Passwörter (_secrets) je Serverprofil durch verschlüsselte."""
+    profiles = payload.get("server_profiles")
+    if not isinstance(profiles, list):
+        return payload
+    out = []
+    for p in profiles:
+        p = dict(p)
+        values = p.pop("_secrets", None)
+        if values:
+            p["secret_enc"] = seal_secrets(secret, values)
+        out.append(p)
+    return {**payload, "server_profiles": out}
+
+
+def unseal_payload(payload: dict, secret: bytes) -> dict:
+    profiles = payload.get("server_profiles")
+    if not isinstance(profiles, list):
+        return payload
+    out = []
+    for p in profiles:
+        if not isinstance(p, dict):
+            continue
+        p = dict(p)
+        blob = p.pop("secret_enc", None)
+        p.pop("_secrets", None)
+        if blob:
+            try:
+                p["_secrets"] = open_secrets(secret, str(blob))
+            except (ValueError, TypeError):
+                pass
+        out.append(p)
+    return {**payload, "server_profiles": out}
+
+
 def build_sync_payload(device_id: str, settings: dict, servers: List[dict],
                        what: Optional[Dict[str, bool]] = None, now: Optional[float] = None) -> dict:
     """Leere Listen werden bewusst nie gesendet, damit der Desktop nichts verliert."""
@@ -763,6 +887,9 @@ def build_sync_payload(device_id: str, settings: dict, servers: List[dict],
             p = {k: s[k] for k in _SYNC_SERVER_KEYS if k in s}
             if s.get("join_code"):
                 p["joincode"] = s["join_code"]
+            secret_values = {k: s[k] for k in SECRET_FIELDS if s.get(k)}
+            if secret_values:
+                p["_secrets"] = secret_values
             profiles.append(p)
         payload["server_profiles"] = profiles
     if what.get("notifications") and settings.get("rules"):
@@ -783,25 +910,35 @@ def build_sync_payload(device_id: str, settings: dict, servers: List[dict],
 def apply_sync_payload(payload: dict, settings: dict, servers: List[dict]) -> List[str]:
     """Wendet empfangene Daten an (Einstellungen und Serverliste werden verändert).
 
-    Gibt eine Liste lesbarer Änderungen zurück. Passwörter werden nie überschrieben."""
+    Gibt eine Liste lesbarer Änderungen zurück. Passwörter kommen nur verschlüsselt an und ersetzen lokale nur, wenn sie mitgeschickt wurden."""
     changes: List[str] = []
     new_servers = 0
-    existing = {f"{s.get('host', '')}:{s.get('tcp_port', 0)}" for s in servers}
+    existing = {f"{s.get('host', '')}:{s.get('tcp_port', 0)}": s for s in servers}
+    updated_pw = 0
     for p in payload.get("server_profiles", []) or []:
         if not isinstance(p, dict) or not p.get("host"):
             continue
         key = f"{p['host']}:{_int(p.get('tcp_port'), 10333)}"
+        incoming = {k: v for k, v in (p.get("_secrets") or {}).items() if k in SECRET_FIELDS and v}
         if key in existing:
+            local = existing[key]
+            changed = {k: v for k, v in incoming.items() if local.get(k) != v}
+            if changed:
+                local.update(changed)
+                updated_pw += 1
             continue
         entry = {k: p[k] for k in _SYNC_SERVER_KEYS if k in p}
         entry["tcp_port"] = _int(p.get("tcp_port"), 10333)
         entry["udp_port"] = _int(p.get("udp_port"), entry["tcp_port"])
         entry["join_code"] = str(p.get("joincode", ""))
+        entry.update(incoming)
         servers.append(entry)
-        existing.add(key)
+        existing[key] = entry
         new_servers += 1
     if new_servers:
         changes.append(f"{new_servers} neue Server")
+    if updated_pw:
+        changes.append(f"Passwörter von {updated_pw} Servern")
     rules = (payload.get("notifications") or {}).get("notification_rules")
     if isinstance(rules, list):
         settings["rules"] = [r for r in rules if isinstance(r, dict)]

@@ -2,6 +2,13 @@ Changelog
 =========
 
 Unveröffentlicht (Android 1.7.0)
+  - Server-Passwörter (inkl. Kanalpasswort) werden jetzt mit synchronisiert, in Android und Desktop.
+    Sie gehen nur verschlüsselt über das Netz (aus dem Kopplungsgeheimnis abgeleiteter Schlüssel).
+    Vorhandene lokale Passwörter werden nur ersetzt, wenn das Gegenstück eines mitschickt.
+  - Android-Sicherung nimmt Passwörter standardmäßig auf und kann mit Sicherungspasswort
+    verschlüsselt werden (die Desktop-Sicherung konnte das bereits).
+  - Desktop-Sync: neue Server vom Android-Gerät werden jetzt tatsächlich angelegt
+    (zuvor scheiterte das ohne Passwortfeld).
 Android-App: Funktionsumfang des Desktop-Clients übernommen
 
 - **Neuer Reiter „Mehr“** (die Navigationsleiste erlaubt nur fünf Reiter).

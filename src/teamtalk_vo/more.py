@@ -1271,7 +1271,9 @@ class MoreMixin:
     # ------------------------------------------------------------------
 
     def _build_backup(self) -> toga.Box:
-        self.sw_backup_pw = toga.Switch("Passwörter in die Sicherung aufnehmen")
+        self.sw_backup_pw = toga.Switch("Passwörter in die Sicherung aufnehmen", value=True)
+        self.bk_passphrase = toga.PasswordInput(
+            placeholder="Passwort für die Sicherung (empfohlen, auch zum Wiederherstellen)")
         self.info_box = display("Info", 180)
         self.sw_autoupdate = toga.Switch(
             "Beim Start nach Updates suchen", value=self._setting("auto_update", True),
@@ -1287,6 +1289,8 @@ class MoreMixin:
             heading("Einstellungen sichern"),
             toga.Label("Server, Einstellungen, Lesezeichen, Notizen und gemerkte Nachrichten."),
             row(self.sw_backup_pw),
+            toga.Label("Ohne Sicherungspasswort liegen die Server-Passwörter lesbar in der Datei."),
+            row(self.bk_passphrase),
             row(button("Sicherung speichern unter …", self._bk_export)),
             row(button("Sicherung wiederherstellen …", self._bk_restore)),
             heading("Info"),
@@ -1296,7 +1300,8 @@ class MoreMixin:
         )
 
     def _bk_export(self, widget) -> None:
-        text = core.make_backup(Path(self.paths.data), bool(self.sw_backup_pw.value))
+        text = core.make_backup(Path(self.paths.data), bool(self.sw_backup_pw.value),
+                                  self.bk_passphrase.value or "")
         self._export_text(f"teamtalk_sicherung_{time.strftime('%Y%m%d')}.json", text)
 
     def _bk_restore(self, widget) -> None:
@@ -1308,7 +1313,8 @@ class MoreMixin:
 
             def restore():
                 try:
-                    done = core.restore_backup(Path(self.paths.data), cache.read_text(encoding="utf-8"))
+                    done = core.restore_backup(Path(self.paths.data), cache.read_text(encoding="utf-8"),
+                                              self.bk_passphrase.value or "")
                 except (ValueError, OSError) as exc:
                     self._more_say(f"Wiederherstellung fehlgeschlagen: {exc}")
                     return

@@ -153,9 +153,9 @@ def test_backup_roundtrip(tmp_path):
     src, dst = tmp_path / "a", tmp_path / "b"
     core.write_json(src / "servers.json", [{"name": "S", "host": "h", "password": "geheim"}])
     core.write_json(src / "settings.json", {"volume": 70})
-    plain = json.loads(core.make_backup(src))
+    plain = json.loads(core.make_backup(src, include_passwords=False))
     assert plain["files"]["servers.json"][0]["password"] == ""
-    full = core.make_backup(src, include_passwords=True)
+    full = core.make_backup(src)
     assert "geheim" in full
     done = core.restore_backup(dst, full)
     assert "servers.json" in done and core.read_json(dst / "settings.json", {})["volume"] == 70
@@ -206,7 +206,7 @@ def test_sync_payload_roundtrip():
                 "status_templates": ["Mittag"]}
     pl = core.build_sync_payload("dev", settings, servers, now=100.0)
     assert pl["version"] == 1 and pl["sender_id"] == "dev" and pl["timestamp"] == 100.0
-    assert "password" not in json.dumps(pl["server_profiles"]) and pl["server_profiles"][0]["joincode"] == "jc"
+    assert "password" not in json.dumps(core.seal_payload(pl, bytes(32))["server_profiles"]) and pl["server_profiles"][0]["joincode"] == "jc"
     assert pl["tts"]["pronunciation_dict"] == {"tt": "Team Talk"}
     assert "channel_bookmarks" not in pl  # nichts Vorhandenes → nichts senden
     empty = core.build_sync_payload("dev", {}, [], now=1.0)
@@ -232,3 +232,27 @@ def test_sync_payload_roundtrip():
     # Doppeltes Anwenden fügt nichts hinzu
     core.apply_sync_payload(desktop, other_settings, other_servers)
     assert len(other_servers) == 2 and len(other_settings["pron_rules"]) == 1
+
+
+def test_encrypted_backup_and_sync_secrets(tmp_path):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    core.write_json(src / "servers.json", [{"name": "S", "host": "h", "password": "geheim"}])
+    text = core.make_backup(src, passphrase="pw123")
+    assert "geheim" not in text and core.backup_is_encrypted(text)
+    with pytest.raises(ValueError):
+        core.restore_backup(dst, text)
+    with pytest.raises(ValueError):
+        core.restore_backup(dst, text, "falsch")
+    core.restore_backup(dst, text, "pw123")
+    assert core.read_json(dst / "servers.json", [])[0]["password"] == "geheim"
+
+    secret = bytes(range(32))
+    servers = [{"name": "S", "host": "h", "tcp_port": 10333, "password": "geheim", "channel_password": "kk"}]
+    wire = core.seal_payload(core.build_sync_payload("dev", {}, servers), secret)
+    assert "geheim" not in json.dumps(wire) and "secret_enc" in wire["server_profiles"][0]
+    got = core.unseal_payload(wire, secret)
+    local = [{"name": "S", "host": "h", "tcp_port": 10333, "password": ""}]
+    changes = core.apply_sync_payload(got, {}, local)
+    assert local[0]["password"] == "geheim" and local[0]["channel_password"] == "kk" and changes
+    other = core.unseal_payload(wire, bytes(32))
+    assert "_secrets" not in other["server_profiles"][0] or not other["server_profiles"][0].get("_secrets")

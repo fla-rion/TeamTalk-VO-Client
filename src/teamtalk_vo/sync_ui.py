@@ -201,11 +201,12 @@ class SyncMixin:
 
     def _sync_apply(self, peer: str, payload: dict) -> None:
         servers = [dataclasses.asdict(s) for s in self.servers.servers]
-        before = len(servers)
+        original = [dict(s) for s in servers]
         changes = core.apply_sync_payload(payload, self.settings, servers)
         known = Server.__dataclass_fields__
-        for entry in servers[before:]:
-            self.servers.put(Server(**{k: v for k, v in entry.items() if k in known}))
+        for i, entry in enumerate(servers):
+            if i >= len(original) or entry != original[i]:
+                self.servers.put(Server(**{k: v for k, v in entry.items() if k in known}))
         try:
             self._settings_path.write_text(__import__("json").dumps(self.settings), encoding="utf-8")
         except OSError:
