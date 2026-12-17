@@ -1,7 +1,7 @@
 Changelog
 =========
 
-Unveröffentlicht (Android 1.7.0)
+11.5.0 (Android 1.7.0)
   - Server-Passwörter (inkl. Kanalpasswort) werden jetzt mit synchronisiert, in Android und Desktop.
     Sie gehen nur verschlüsselt über das Netz (aus dem Kopplungsgeheimnis abgeleiteter Schlüssel).
     Vorhandene lokale Passwörter werden nur ersetzt, wenn das Gegenstück eines mitschickt.
