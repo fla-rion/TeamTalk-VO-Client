@@ -100,3 +100,21 @@ def test_unpair_and_store_persistence(pair, tmp_path):
     assert again.device_id == a.store.device_id and again.get(b.store.device_id)
     a.unpair(b.store.device_id)
     assert a.store.get(b.store.device_id) is None
+
+
+def test_reachability_and_info_callback(pair):
+    a, b, _ = pair
+    res = sync.reachability([("lo", "127.0.0.1"), ("kaputt", "203.0.113.1")], a.port, timeout=0.5)
+    assert res[0] == ("lo", "127.0.0.1", True) and res[1][2] is False
+
+
+def test_pairing_attempt_is_reported(tmp_path):
+    seen = []
+    a = sync.SyncService(tmp_path / "a", "A", dict, lambda p, d: None, port=0, on_info=seen.append)
+    b = sync.SyncService(tmp_path / "b", "B", dict, lambda p, d: None, port=0)
+    code, port = a.start_pairing()
+    out = []
+    b.pair_with("127.0.0.1", port, "999999" if code != "999999" else "000000", lambda ok, m: out.append(ok))
+    assert wait(lambda: out) and wait(lambda: len(seen) >= 2)
+    assert seen[0].startswith("Kopplungsversuch von 127.0.0.1") and "fehlgeschlagen" in seen[1]
+    a.stop_pairing()

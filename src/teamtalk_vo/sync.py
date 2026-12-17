@@ -21,8 +21,20 @@ SYNC_PORT = 19882
 MDNS_TYPE = "_ttvocsync._tcp.local."
 MAX_MESSAGE = 10 * 1024 * 1024
 MAX_CLOCK_SKEW = 300
-CODE_VALID_SECONDS = 120
+CODE_VALID_SECONDS = 300
 PLATFORM = "Android"
+
+
+def reachability(addresses: List[tuple], port: int, timeout: float = 2.0) -> List[tuple]:
+    """Prüft, ob der eigene Port über jede Adresse des Geräts erreichbar ist: (Schnittstelle, Adresse, ok)."""
+    out = []
+    for name, ip in addresses:
+        try:
+            socket.create_connection((ip, port), timeout=timeout).close()
+            out.append((name, ip, True))
+        except OSError:
+            out.append((name, ip, False))
+    return out
 
 
 def local_ip() -> str:
@@ -148,7 +160,8 @@ class SyncService:
     def __init__(self, data_dir: Path, device_name: str,
                  build_payload: Callable[[], Dict[str, Any]],
                  apply_payload: Callable[[str, Dict[str, Any]], None],
-                 port: int = SYNC_PORT) -> None:
+                 port: int = SYNC_PORT, on_info: Optional[Callable[[str], None]] = None) -> None:
+        self.on_info = on_info or (lambda text: None)
         self.store = DeviceStore(Path(data_dir) / "sync_devices.json", device_name)
         self._build, self._apply = build_payload, apply_payload
         self.port = port
@@ -276,9 +289,12 @@ class SyncService:
             except OSError:
                 return
             attempts += 1
+            self.on_info(f"Kopplungsversuch von {addr[0]}")
             try:
                 if self._pairing_handle(conn, addr[0], code):
+                    self.on_info("Kopplung erfolgreich")
                     break
+                self.on_info("Kopplung fehlgeschlagen: falscher Code oder Abbruch")
             finally:
                 conn.close()
         try:
@@ -315,7 +331,8 @@ class SyncService:
         try:
             sock = socket.create_connection((host, port), timeout=15.0)
         except OSError as exc:
-            done(False, f"Verbindung fehlgeschlagen: {exc}")
+            done(False, f"Verbindung zu {host} Port {port} nicht möglich ({exc}). "
+                        "Gleiches WLAN? Adresse und Port richtig?")
             return
         try:
             hello = _recv_json(sock)

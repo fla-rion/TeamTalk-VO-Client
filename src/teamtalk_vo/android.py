@@ -425,3 +425,52 @@ def multicast(enable: bool) -> None:
             _multicast_lock = None
     except Exception:
         pass
+
+
+def local_addresses() -> list:
+    """Alle IPv4-Adressen des Geräts als (Schnittstelle, Adresse); WLAN zuerst."""
+    found = []
+    try:
+        NetworkInterface = jclass("java.net.NetworkInterface")
+        interfaces = NetworkInterface.getNetworkInterfaces()
+        while interfaces.hasMoreElements():
+            nic = interfaces.nextElement()
+            if not nic.isUp() or nic.isLoopback():
+                continue
+            addrs = nic.getInetAddresses()
+            while addrs.hasMoreElements():
+                addr = addrs.nextElement()
+                text = str(addr.getHostAddress())
+                if "." in text and not text.startswith("169.254"):
+                    found.append((str(nic.getName()), text))
+    except Exception:
+        pass
+    found.sort(key=lambda p: (not p[0].startswith("wlan"), p[0]))
+    return found
+
+
+_wifi_boost_lock = None
+
+
+def wifi_boost(enable: bool) -> None:
+    """WLAN-Energiesparen aus und Bildschirm an, solange eingehende Verbindungen erwartet werden."""
+    global _wifi_boost_lock
+    try:
+        Context = jclass("android.content.Context")
+        WifiManager = jclass("android.net.wifi.WifiManager")
+        WindowManager = jclass("android.view.WindowManager$LayoutParams")
+        activity = _activity()
+        if enable and _wifi_boost_lock is None:
+            wifi = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+            _wifi_boost_lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TeamTalkVO:pairing")
+            _wifi_boost_lock.acquire()
+        elif not enable and _wifi_boost_lock is not None:
+            if _wifi_boost_lock.isHeld():
+                _wifi_boost_lock.release()
+            _wifi_boost_lock = None
+        if enable:
+            activity.getWindow().addFlags(WindowManager.FLAG_KEEP_SCREEN_ON)
+        else:
+            activity.getWindow().clearFlags(WindowManager.FLAG_KEEP_SCREEN_ON)
+    except Exception:
+        pass

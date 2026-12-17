@@ -15,7 +15,8 @@ from .servers import Server
 class SyncMixin:
     def _init_sync(self) -> None:
         self.sync = sync.SyncService(
-            Path(self.paths.data), android.device_name(), self._sync_build, self._sync_received)
+            Path(self.paths.data), android.device_name(), self._sync_build, self._sync_received,
+            on_info=lambda text: self._loop.call_soon_threadsafe(self._sync_say, text))
         self._sync_what = {k: self.settings.get(f"sync_{k}", True) for k in core.SYNC_WHAT}
 
     def _start_sync_if_enabled(self) -> None:
@@ -47,7 +48,8 @@ class SyncMixin:
             self.sync_info,
             heading("Koppeln"),
             toga.Label("Variante 1: Dieses Gerät zeigt einen Code, das andere gibt ihn ein."),
-            row(button("Kopplung starten", self._sync_start_pairing)),
+            row(button("Kopplung starten", self._sync_start_pairing),
+                button("Erreichbarkeit prüfen", self._sync_selftest)),
             self.sync_code,
             toga.Label("Variante 2: Code des anderen Geräts hier eingeben."),
             row(self.sync_host), row(self.sync_port), row(self.sync_code_in),
@@ -66,8 +68,10 @@ class SyncMixin:
 
     def _refresh_sync(self) -> None:
         self.sw_sync.value = self.sync.running
-        self.sync_info.value = (f"Name: {self.sync.store.name}\nAdresse: {sync.local_ip()}\n"
-                                f"Sync-Port: {self.sync.port}")
+        addrs = android.local_addresses() or [("?", sync.local_ip())]
+        self.sync_info.value = (f"Name: {self.sync.store.name}\n"
+                                + "\n".join(f"Adresse: {ip} ({name})" for name, ip in addrs)
+                                + f"\nSync-Port: {self.sync.port}")
         self._sync_dev_map = {}
         labels = []
         for d in self.sync.store.devices():
@@ -92,6 +96,7 @@ class SyncMixin:
             android.multicast(True)
             ok = self.sync.start()
             self._sync_say("Sync-Dienst läuft" if ok else "Sync-Port ist belegt")
+            self._refresh_sync()
         else:
             self.sync.stop()
             android.multicast(False)
@@ -104,9 +109,43 @@ class SyncMixin:
     # -- Koppeln --
     def _sync_start_pairing(self, widget) -> None:
         code, port = self.sync.start_pairing()
-        self.sync_code.text = (f"Code {' '.join(code)}, Adresse {sync.local_ip()}, Port {port}. "
-                               "Gilt zwei Minuten. Gib alles auf dem anderen Gerät ein.")
+        android.wifi_boost(True)
+        addrs = android.local_addresses() or [("?", sync.local_ip())]
+        ips = " oder ".join(ip for _, ip in addrs)
+        self.sync_code.text = (f"Code {' '.join(code)}, Adresse {ips}, Port {port}. "
+                               "Gilt fünf Minuten. Diese App offen und den Bildschirm an lassen. "
+                               "Gib alles auf dem anderen Gerät ein.")
         android.announce(self.sync_code.text)
+        self._loop.create_task(self._sync_pairing_watch())
+
+    async def _sync_pairing_watch(self) -> None:
+        import asyncio
+        while self.sync.pairing_code:
+            await asyncio.sleep(2)
+        android.wifi_boost(False)
+        self._refresh_sync()
+
+    def _sync_selftest(self, widget) -> None:
+        """Prüft, ob das Gerät über seine eigenen Adressen erreichbar ist."""
+        if not self.sync.pairing_port and not self.sync.running:
+            self._sync_say("Erst „Kopplung starten“ oder den Sync-Dienst einschalten")
+            return
+        import threading
+        port = self.sync.pairing_port or self.sync.port
+        addrs = android.local_addresses()
+
+        def work():
+            res = sync.reachability(addrs, port)
+            self._loop.call_soon_threadsafe(self._sync_selftest_done, res, port)
+        threading.Thread(target=work, daemon=True).start()
+        self._sync_say("Prüfe …")
+
+    def _sync_selftest_done(self, res, port: int) -> None:
+        if not res:
+            self._sync_say("Keine Netzwerkadresse gefunden. Ist WLAN an?")
+            return
+        parts = [f"{ip} ({name}): {'erreichbar' if ok else 'nicht erreichbar'}" for name, ip, ok in res]
+        self._sync_say(f"Port {port}: " + "; ".join(parts))
 
     def _sync_pair(self, widget) -> None:
         host, code = (self.sync_host.value or "").strip(), (self.sync_code_in.value or "").strip()
