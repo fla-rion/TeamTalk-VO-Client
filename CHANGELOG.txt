@@ -1,6 +1,10 @@
 Changelog
 =========
 
+11.5.2 (Android 1.7.2)
+  - Android: Wenn beim Start eine neue Version verfügbar ist, erscheint ein Dialog „Update verfügbar“
+    (Installieren oder Später, einmal je Version) plus Benachrichtigung.
+
 11.5.1 (Android 1.7.1)
   - Android-Updater überarbeitet: Versionserkennung per Release-Tag, bei Test- und Entwicklungsbuilds
     per Bauzeit gegen die Veröffentlichung. Installierte Version wird angezeigt, Fehler der
