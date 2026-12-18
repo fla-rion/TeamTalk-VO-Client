@@ -1236,9 +1236,32 @@ class MoreMixin:
             self._up_say(text, manual)
             return
         self.up_notes.value = f"{info.name}, {info.date}\n\n{info.notes}" if hasattr(self, "up_notes") else ""
-        self._say("system", f"Update verfügbar: {info.tag}. Unter Mehr, Update installieren.",
-                  background_title="TeamTalk VO Client")
         self._up_say(f"Update verfügbar: {info.tag}, {format_size(info.size)}. Installiert: {self._up_installed_text()}")
+        if not manual and self._setting("update_dismissed", "") != info.tag:
+            self._loop.create_task(self._up_prompt(info))
+
+    async def _up_prompt(self, info) -> None:
+        """Beim Start: Dialog „Update verfügbar“ mit Installieren oder Später (einmal je Version)."""
+        if getattr(self, "_up_prompting", False):
+            return
+        self._up_prompting = True
+        title = "Update verfügbar"
+        text = (f"Version {info.tag} ({format_size(info.size)}) ist verfügbar.\n"
+                f"Installiert: {self._up_installed_text()}\n\n{info.notes[:600]}\n\nJetzt installieren?")
+        android.notify(title, f"Version {info.tag} ist verfügbar", )
+        try:
+            try:
+                answer = await self.main_window.dialog(toga.QuestionDialog(title, text))
+            except AttributeError:      # ältere Toga-Version
+                answer = await self.main_window.question_dialog(title, text)
+        except Exception:
+            self._up_prompting = False
+            return
+        self._up_prompting = False
+        if answer:
+            self._up_download(None)
+        else:
+            self._save_setting("update_dismissed", info.tag)
 
     def _up_download_latest(self, widget) -> None:
         """Neueste Version installieren, auch wenn die Versionserkennung kein Update meldet."""
