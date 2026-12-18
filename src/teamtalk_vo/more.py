@@ -1199,34 +1199,55 @@ class MoreMixin:
     def _up_check(self, manual: bool = False) -> None:
         """Im Hintergrund nach einem neueren Release mit Android-APK suchen."""
         import threading
-        tag = current_build_tag()
+        tag, built_at = current_build_tag(), current_build_time()
         if manual:
             self._up_say("Suche nach Updates …")
 
         def work():
             try:
                 released = core.newest_android_release(android.http_get(core.RELEASES_API))
-                info = released if core.update_available(tag, released) else None
             except Exception as exc:
-                if manual:
-                    self._loop.call_soon_threadsafe(self._up_say, f"Update-Suche fehlgeschlagen: {exc}")
+                # Auch beim stillen Start-Check den Grund anzeigen (ohne Ansage)
+                self._loop.call_soon_threadsafe(
+                    self._up_say, f"Update-Suche fehlgeschlagen: {exc}", manual)
                 return
+            info = released if core.update_available(tag, released, built_at) else None
             self._loop.call_soon_threadsafe(self._up_result, info, released, manual)
         threading.Thread(target=work, daemon=True).start()
 
+    def _up_installed_text(self) -> str:
+        name, code = android.installed_version()
+        text = core.describe_version(current_build_tag(), current_build_time(), name or self.version)
+        return f"{text}, Code {code}" if code else text
+
     def _up_result(self, info, newest, manual: bool) -> None:
         self._update = info
+        self._latest = newest
+        if newest is None:
+            self._up_say("Kein Android-Release gefunden", manual)
+            return
         if info is None:
-            if manual:
-                if not current_build_tag() and newest:
-                    self._up_say(f"Entwicklungsbuild; neueste Version ist {newest.tag}")
-                else:
-                    self._up_say("Du hast bereits die neueste Version")
+            tag = current_build_tag()
+            if core.version_tuple(tag):
+                text = f"Aktuell: {self._up_installed_text()}. Die neueste Version {newest.tag} ist bereits installiert."
+            else:
+                text = (f"Aktuell: {self._up_installed_text()}. Neueste veröffentlichte Version: {newest.tag}. "
+                        f"Mit „Neueste Version installieren“ kannst du sie trotzdem einspielen.")
+            self._up_say(text, manual)
             return
         self.up_notes.value = f"{info.name}, {info.date}\n\n{info.notes}" if hasattr(self, "up_notes") else ""
         self._say("system", f"Update verfügbar: {info.tag}. Unter Mehr, Update installieren.",
                   background_title="TeamTalk VO Client")
-        self._up_say(f"Update verfügbar: {info.tag}, {format_size(info.size)}")
+        self._up_say(f"Update verfügbar: {info.tag}, {format_size(info.size)}. Installiert: {self._up_installed_text()}")
+
+    def _up_download_latest(self, widget) -> None:
+        """Neueste Version installieren, auch wenn die Versionserkennung kein Update meldet."""
+        latest = getattr(self, "_latest", None)
+        if latest is None:
+            self._up_say("Erst nach Updates suchen")
+            return
+        self._update = latest
+        self._up_download(widget)
 
     def _up_download(self, widget) -> None:
         info = getattr(self, "_update", None)
@@ -1240,7 +1261,8 @@ class MoreMixin:
         self._download_id = android.start_download(info.apk_url, info.apk_name,
                                                    f"TeamTalk VO Client {info.tag}")
         if self._download_id < 0:
-            self._up_say("Download konnte nicht gestartet werden")
+            self._up_say("Download konnte nicht gestartet werden, öffne ihn im Browser")
+            android.open_url(info.apk_url)
             return
         self._up_say("Lade Update herunter …")
         self._loop.create_task(self._up_poll())
@@ -1263,7 +1285,10 @@ class MoreMixin:
                     self._up_say("Download fertig. Zum Installieren die Benachrichtigung antippen.")
                 return
             elif state in ("failed", "unknown"):
-                self._up_say("Download fehlgeschlagen")
+                self._up_say("Download fehlgeschlagen, öffne ihn im Browser")
+                info = getattr(self, "_update", None)
+                if info is not None:
+                    android.open_url(info.apk_url)
                 return
 
     # ------------------------------------------------------------------
@@ -1280,11 +1305,13 @@ class MoreMixin:
             on_change=lambda w: self._save_setting("auto_update", bool(w.value)))
         self.up_notes = display("Neuigkeiten der neuen Version", 160)
         self.up_status = status_label()
+        self.up_status.text = f"Installiert: {self._up_installed_text()}"
         return column(
             heading("Update"),
             row(self.sw_autoupdate),
             row(button("Nach Update suchen", lambda w: self._up_check(manual=True)),
                 button("Herunterladen und installieren", self._up_download)),
+            row(button("Neueste Version installieren", self._up_download_latest)),
             self.up_status, self.up_notes,
             heading("Einstellungen sichern"),
             toga.Label("Server, Einstellungen, Lesezeichen, Notizen und gemerkte Nachrichten."),
@@ -1329,7 +1356,7 @@ class MoreMixin:
 
     def _bk_info(self, widget) -> None:
         self.info_box.value = "\n".join([
-            f"TeamTalk VO Client für Android {self.version}, Build {current_build_tag() or 'Entwicklung'}",
+            f"TeamTalk VO Client für Android {self.version}, Build {current_build_tag() or 'Entwicklung'}, {self._up_installed_text()}",
             f"SDK-Version: {self.client.server_version or 'nicht verbunden'}",
             f"Datenordner: {self.paths.data}",
             "Basiert auf dem TeamTalk-5-SDK von BearWare.dk.",
@@ -1343,6 +1370,15 @@ def current_build_tag() -> str:
         return RELEASE
     except ImportError:
         return ""
+
+
+def current_build_time() -> float:
+    """Zeitpunkt, an dem die CI diese App gebaut hat (0 bei Entwicklungsbuilds)."""
+    try:
+        from ._build import BUILT_AT
+        return float(BUILT_AT)
+    except (ImportError, ValueError):
+        return 0.0
 
 
 def core_root() -> str:

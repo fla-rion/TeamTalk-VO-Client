@@ -338,6 +338,29 @@ def install_downloaded(app, download_id: int) -> bool:
         return False
 
 
+def open_url(url: str) -> bool:
+    """Öffnet eine Adresse im Browser (Rückfall, wenn die Installation nicht startet)."""
+    try:
+        Uri = jclass("android.net.Uri")
+        intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        _activity().startActivity(intent)
+        return True
+    except Exception:
+        return False
+
+
+def installed_version() -> tuple:
+    """(versionName, versionCode) des installierten Pakets; ('', 0) wenn nicht lesbar."""
+    try:
+        activity = _activity()
+        info = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0)
+        code = int(info.getLongVersionCode()) if hasattr(info, "getLongVersionCode") else int(info.versionCode)
+        return (str(info.versionName or ""), code)
+    except Exception:
+        return ("", 0)
+
+
 def can_install_packages() -> bool:
     try:
         return bool(_activity().getPackageManager().canRequestPackageInstalls())

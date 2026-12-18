@@ -69,7 +69,21 @@ jobs:
       - name: Release-Tag in die App schreiben (für den In-App-Updater)
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "RELEASE = \"$TAG\"" > src/teamtalk_vo/_build.py
+          python3 - "$TAG" <<'PY'
+          import re, sys, time
+          tag = sys.argv[1]
+          nums = [int(n) for n in re.findall(r"\d+", tag)[:3]]
+          nums += [0] * (3 - len(nums))
+          code = nums[0] * 100_000_000 + nums[1] * 1_000_000 + nums[2] * 10_000
+          with open("src/teamtalk_vo/_build.py", "w", encoding="utf-8") as f:
+              f.write(f'RELEASE = "{tag}"\nBUILT_AT = {time.time():.0f}\nVERSION_CODE = {code}\n')
+          # versionCode wächst mit dem Tag, damit Android Updates immer als Update erkennt
+          if re.match(r"^v?\d+\.\d+", tag):
+              text = open("pyproject.toml", encoding="utf-8").read()
+              head = "[tool.briefcase.app.teamtalk-vo.android]\n"
+              text = text.replace(head, head + f"version_code = {code}\n", 1)
+              open("pyproject.toml", "w", encoding="utf-8").write(text)
+          PY
           cat src/teamtalk_vo/_build.py
 
       - name: TeamTalk-Android-SDK holen

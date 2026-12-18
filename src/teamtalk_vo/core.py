@@ -8,6 +8,7 @@ tt://-Links, .tt-Dateien, Beitrittscodes und Einstellungs-Sicherung.
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -677,6 +678,21 @@ class UpdateInfo:
     apk_name: str
     apk_url: str
     size: int
+    published: float = 0.0      # Veröffentlichung als Unix-Zeit (UTC)
+
+
+def parse_iso_utc(text: str) -> float:
+    """'2026-12-17T10:00:00Z' → Unix-Zeit; Unlesbares → 0."""
+    try:
+        return float(calendar.timegm(time.strptime((text or "")[:19], "%Y-%m-%dT%H:%M:%S")))
+    except ValueError:
+        return 0.0
+
+
+def version_code_for(tag: str) -> int:
+    """Streng wachsender Android-versionCode aus dem Release-Tag: v11.5.0 → 1105000000."""
+    v = (version_tuple(tag) + (0, 0, 0))[:3]
+    return v[0] * 100_000_000 + v[1] * 1_000_000 + v[2] * 10_000
 
 
 def version_tuple(text: str) -> tuple:
@@ -701,23 +717,42 @@ def newest_android_release(releases_json: str) -> Optional[UpdateInfo]:
             continue
         info = UpdateInfo(r.get("tag_name", ""), r.get("name") or r.get("tag_name", ""),
                           (r.get("published_at") or "")[:10], (r.get("body") or "").strip(),
-                          asset["name"], asset["browser_download_url"], int(asset.get("size", 0)))
+                          asset["name"], asset["browser_download_url"], int(asset.get("size", 0)),
+                          parse_iso_utc(r.get("published_at") or ""))
         if best is None or version_tuple(info.tag) > version_tuple(best.tag):
             best = info
     return best
 
 
-def update_available(current_tag: str, info: Optional[UpdateInfo]) -> bool:
-    """Ohne bekannte eigene Version (Entwicklungsbuild) wird kein Update behauptet."""
-    if info is None or not version_tuple(current_tag):
+def update_available(current_tag: str, info: Optional[UpdateInfo], built_at: float = 0.0) -> bool:
+    """Entscheidet, ob `info` neuer ist als die laufende App.
+
+    1. Release-Tag der App lesbar (v11.5.0): Versionsnummern vergleichen.
+    2. Sonst (Test- oder Entwicklungsbuild): Bauzeit der App mit der Veröffentlichung vergleichen.
+    3. Ohne beides wird kein Update behauptet (aber Neuinstallation bleibt manuell möglich)."""
+    if info is None:
         return False
-    return version_tuple(info.tag) > version_tuple(current_tag)
+    current = version_tuple(current_tag)
+    if current:
+        return version_tuple(info.tag) > current
+    if built_at and info.published:
+        return info.published > built_at + 60
+    return False
 
 
-def check_for_update(current_tag: str, fetch: Callable[[str], str]) -> Optional[UpdateInfo]:
+def check_for_update(current_tag: str, fetch: Callable[[str], str],
+                     built_at: float = 0.0) -> Optional[UpdateInfo]:
     """Liefert das neuere Release oder None. Blockiert – nur im Hintergrund-Thread aufrufen."""
     info = newest_android_release(fetch(RELEASES_API))
-    return info if update_available(current_tag, info) else None
+    return info if update_available(current_tag, info, built_at) else None
+
+
+def describe_version(current_tag: str, built_at: float, app_version: str) -> str:
+    if version_tuple(current_tag):
+        return f"Version {app_version}, Release {current_tag}"
+    if current_tag:
+        return f"Version {app_version}, Testbuild {current_tag}"
+    return f"Version {app_version}, Entwicklungsstand"
 
 
 # ----------------------------------------------------------------------

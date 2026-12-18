@@ -256,3 +256,24 @@ def test_encrypted_backup_and_sync_secrets(tmp_path):
     assert local[0]["password"] == "geheim" and local[0]["channel_password"] == "kk" and changes
     other = core.unseal_payload(wire, bytes(32))
     assert "_secrets" not in other["server_profiles"][0] or not other["server_profiles"][0].get("_secrets")
+
+
+def test_update_detection_by_tag_and_build_time():
+    info = core.UpdateInfo("v11.5.0", "n", "2026-12-17", "", "a-android.apk", "u", 1,
+                           core.parse_iso_utc("2026-12-17T10:00:00Z"))
+    assert core.update_available("v11.4.0", info)
+    assert not core.update_available("v11.5.0", info)
+    assert not core.update_available("v12.0.0", info)
+    old_build = core.parse_iso_utc("2026-12-16T10:00:00Z")
+    new_build = core.parse_iso_utc("2026-12-18T10:00:00Z")
+    assert core.update_available("test-build", info, old_build)      # Testbuild älter als Release
+    assert not core.update_available("test-build", info, new_build)
+    assert not core.update_available("", info)                       # nichts bekannt: kein Alarm
+    assert not core.update_available("v11.4.0", None)
+
+
+def test_version_code_grows_with_tag():
+    codes = [core.version_code_for(t) for t in ("v1.7.0", "v11.4.0", "v11.5.0", "v11.5.1", "v12.0.0")]
+    assert codes == sorted(codes) and len(set(codes)) == len(codes)
+    assert core.version_code_for("v11.5.0") == 1_105_000_000 < 2_100_000_000
+    assert "Testbuild" in core.describe_version("test-build", 0, "1.7.0")

@@ -1,7 +1,11 @@
 Changelog
 =========
 
-11.5.0 (Android 1.7.0)
+11.5.1 (Android 1.7.1)
+  - Android-Updater überarbeitet: Versionserkennung per Release-Tag, bei Test- und Entwicklungsbuilds
+    per Bauzeit gegen die Veröffentlichung. Installierte Version wird angezeigt, Fehler der
+    Update-Suche stehen im Statusfeld, „Neueste Version installieren“ geht auch ohne erkanntes Update,
+    Browser als Rückfall. Der Android-versionCode wächst jetzt automatisch mit dem Release-Tag.
   - Server-Passwörter (inkl. Kanalpasswort) werden jetzt mit synchronisiert, in Android und Desktop.
     Sie gehen nur verschlüsselt über das Netz (aus dem Kopplungsgeheimnis abgeleiteter Schlüssel).
     Vorhandene lokale Passwörter werden nur ersetzt, wenn das Gegenstück eines mitschickt.
